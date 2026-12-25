@@ -1,7 +1,8 @@
 //! `A2aExecutor` async trait, execution context, cancellation handle, event sink, and live
-//! `TaskStream` abstraction for plugging OMS agents or bridges into the A2A runtime.
+//! `TaskStream` abstraction with bounded idle deadlines for plugging OMS agents or bridges into
+//! the A2A runtime.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -163,7 +164,7 @@ pub(crate) enum InitialStreamResolution {
     /// Executor finished updating the task; contains the latest task snapshot in case no events
     /// were broadcast.
     TaskFinished(Box<Task>),
-    /// Executor returned an error before emitting any task events.
+    /// Executor returned an error (or panicked) before emitting any task events.
     Failed(A2aError),
 }
 
@@ -196,14 +197,18 @@ enum StreamPhase {
 /// - For a task stream, emits an initial `StreamResponse::Task` snapshot first, followed in exact
 ///   order by every `TaskStatusUpdateEvent` and `TaskArtifactUpdateEvent`, closing automatically
 ///   once a terminal state (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) is delivered.
+/// - Enforces a bounded idle deadline (`stream_idle_timeout`) so abandoned or stalled tasks do not
+///   hold open streaming responses indefinitely (`CS-37`).
 pub struct TaskStream {
     phase: StreamPhase,
+    idle_timeout: Duration,
 }
 
 impl TaskStream {
     pub(crate) fn from_subscription(
         initial_snapshot: Task,
         events_rx: broadcast::Receiver<StreamResponse>,
+        idle_timeout: Duration,
     ) -> Self {
         let close_after = initial_snapshot.status.state.is_terminal();
         Self {
@@ -212,6 +217,7 @@ impl TaskStream {
                 events_rx,
                 close_after_buffered: close_after,
             },
+            idle_timeout,
         }
     }
 
@@ -219,6 +225,7 @@ impl TaskStream {
         initial_task: Task,
         resolution_rx: oneshot::Receiver<InitialStreamResolution>,
         events_rx: broadcast::Receiver<StreamResponse>,
+        idle_timeout: Duration,
     ) -> Self {
         Self {
             phase: StreamPhase::PendingInitial {
@@ -226,10 +233,11 @@ impl TaskStream {
                 resolution_rx,
                 events_rx,
             },
+            idle_timeout,
         }
     }
 
-    pub(crate) fn single_message(message: Message) -> Self {
+    pub(crate) fn single_message(message: Message, idle_timeout: Duration) -> Self {
         let (_tx, rx) = broadcast::channel(1);
         Self {
             phase: StreamPhase::EmitBuffered {
@@ -237,6 +245,7 @@ impl TaskStream {
                 events_rx: rx,
                 close_after_buffered: true,
             },
+            idle_timeout,
         }
     }
 
@@ -244,6 +253,7 @@ impl TaskStream {
     /// cleanly.
     pub async fn next_event(&mut self) -> Result<Option<StreamResponse>, A2aError> {
         let current = std::mem::replace(&mut self.phase, StreamPhase::Closed);
+        let idle = self.idle_timeout;
         match current {
             StreamPhase::Closed => Ok(None),
             StreamPhase::EmitBuffered {
@@ -264,72 +274,46 @@ impl TaskStream {
                 mut resolution_rx,
                 mut events_rx,
             } => {
-                tokio::select! {
-                    biased;
-                    event_res = events_rx.recv() => {
-                        match event_res {
-                            Ok(first_event) => {
-                                let close_after = is_terminal_stream_event(&first_event);
-                                self.phase = StreamPhase::EmitBuffered {
-                                    buffered: Box::new(first_event),
-                                    events_rx,
-                                    close_after_buffered: close_after,
-                                };
-                                Ok(Some(StreamResponse::Task(*initial_task)))
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                self.phase = StreamPhase::Closed;
-                                Err(A2aError::Internal {
-                                    message: format!(
-                                        "task stream lagged and dropped {skipped} events"
-                                    ),
-                                })
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                match resolution_rx.await {
-                                    Ok(InitialStreamResolution::DirectMessage(msg)) => {
-                                        self.phase = StreamPhase::Closed;
-                                        Ok(Some(StreamResponse::Message(*msg)))
-                                    }
-                                    Ok(InitialStreamResolution::TaskFinished(latest_task)) => {
-                                        self.phase = StreamPhase::Closed;
-                                        Ok(Some(StreamResponse::Task(*latest_task)))
-                                    }
-                                    Ok(InitialStreamResolution::Failed(err)) => {
-                                        self.phase = StreamPhase::Closed;
-                                        Err(err)
-                                    }
-                                    Err(_) => {
-                                        self.phase = StreamPhase::Closed;
-                                        Ok(Some(StreamResponse::Task(*initial_task)))
-                                    }
-                                }
-                            }
-                        }
+                let wait_res = tokio::time::timeout(idle, async {
+                    tokio::select! {
+                        biased;
+                        event_res = events_rx.recv() => PendingSelect::Event(Box::new(event_res)),
+                        res = &mut resolution_rx => PendingSelect::Resolution(res),
                     }
-                    res = &mut resolution_rx => {
-                        match res {
+                })
+                .await;
+
+                match wait_res {
+                    Err(_elapsed) => {
+                        self.phase = StreamPhase::Closed;
+                        Err(A2aError::Internal {
+                            message: "task stream timed out waiting for initial event".to_owned(),
+                        })
+                    }
+                    Ok(PendingSelect::Event(boxed_res)) => match *boxed_res {
+                        Ok(first_event) => {
+                            let close_after = is_terminal_stream_event(&first_event);
+                            self.phase = StreamPhase::EmitBuffered {
+                                buffered: Box::new(first_event),
+                                events_rx,
+                                close_after_buffered: close_after,
+                            };
+                            Ok(Some(StreamResponse::Task(*initial_task)))
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            self.phase = StreamPhase::Closed;
+                            Err(A2aError::Internal {
+                                message: format!("task stream lagged and dropped {skipped} events"),
+                            })
+                        }
+                        Err(broadcast::error::RecvError::Closed) => match resolution_rx.await {
                             Ok(InitialStreamResolution::DirectMessage(msg)) => {
                                 self.phase = StreamPhase::Closed;
                                 Ok(Some(StreamResponse::Message(*msg)))
                             }
                             Ok(InitialStreamResolution::TaskFinished(latest_task)) => {
-                                if let Ok(first_event) = events_rx.try_recv() {
-                                    let close_after = is_terminal_stream_event(&first_event);
-                                    self.phase = StreamPhase::EmitBuffered {
-                                        buffered: Box::new(first_event),
-                                        events_rx,
-                                        close_after_buffered: close_after,
-                                    };
-                                    Ok(Some(StreamResponse::Task(*initial_task)))
-                                } else {
-                                    if latest_task.status.state.is_terminal() {
-                                        self.phase = StreamPhase::Closed;
-                                    } else {
-                                        self.phase = StreamPhase::Live { events_rx };
-                                    }
-                                    Ok(Some(StreamResponse::Task(*latest_task)))
-                                }
+                                self.phase = StreamPhase::Closed;
+                                Ok(Some(StreamResponse::Task(*latest_task)))
                             }
                             Ok(InitialStreamResolution::Failed(err)) => {
                                 self.phase = StreamPhase::Closed;
@@ -337,34 +321,85 @@ impl TaskStream {
                             }
                             Err(_) => {
                                 self.phase = StreamPhase::Closed;
-                                Ok(None)
+                                Err(A2aError::Internal {
+                                    message: "executor terminated unexpectedly before emitting stream events".to_owned(),
+                                })
+                            }
+                        },
+                    },
+                    Ok(PendingSelect::Resolution(res)) => match res {
+                        Ok(InitialStreamResolution::DirectMessage(msg)) => {
+                            self.phase = StreamPhase::Closed;
+                            Ok(Some(StreamResponse::Message(*msg)))
+                        }
+                        Ok(InitialStreamResolution::TaskFinished(latest_task)) => {
+                            if let Ok(first_event) = events_rx.try_recv() {
+                                let close_after = is_terminal_stream_event(&first_event);
+                                self.phase = StreamPhase::EmitBuffered {
+                                    buffered: Box::new(first_event),
+                                    events_rx,
+                                    close_after_buffered: close_after,
+                                };
+                                Ok(Some(StreamResponse::Task(*initial_task)))
+                            } else {
+                                if latest_task.status.state.is_terminal() {
+                                    self.phase = StreamPhase::Closed;
+                                } else {
+                                    self.phase = StreamPhase::Live { events_rx };
+                                }
+                                Ok(Some(StreamResponse::Task(*latest_task)))
                             }
                         }
+                        Ok(InitialStreamResolution::Failed(err)) => {
+                            self.phase = StreamPhase::Closed;
+                            Err(err)
+                        }
+                        Err(_) => {
+                            self.phase = StreamPhase::Closed;
+                            Err(A2aError::Internal {
+                                message: "executor terminated unexpectedly before resolving stream"
+                                    .to_owned(),
+                            })
+                        }
+                    },
+                }
+            }
+            StreamPhase::Live { mut events_rx } => {
+                let recv_res = tokio::time::timeout(idle, events_rx.recv()).await;
+                match recv_res {
+                    Err(_elapsed) => {
+                        self.phase = StreamPhase::Closed;
+                        Err(A2aError::Internal {
+                            message: "task stream timed out waiting for next event".to_owned(),
+                        })
+                    }
+                    Ok(Ok(event)) => {
+                        if is_terminal_stream_event(&event) {
+                            self.phase = StreamPhase::Closed;
+                        } else {
+                            self.phase = StreamPhase::Live { events_rx };
+                        }
+                        Ok(Some(event))
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                        self.phase = StreamPhase::Closed;
+                        Err(A2aError::Internal {
+                            message: format!("task stream lagged and dropped {skipped} events"),
+                        })
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        self.phase = StreamPhase::Closed;
+                        Ok(None)
                     }
                 }
             }
-            StreamPhase::Live { mut events_rx } => match events_rx.recv().await {
-                Ok(event) => {
-                    if is_terminal_stream_event(&event) {
-                        self.phase = StreamPhase::Closed;
-                    } else {
-                        self.phase = StreamPhase::Live { events_rx };
-                    }
-                    Ok(Some(event))
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    self.phase = StreamPhase::Closed;
-                    Err(A2aError::Internal {
-                        message: format!("task stream lagged and dropped {skipped} events"),
-                    })
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    self.phase = StreamPhase::Closed;
-                    Ok(None)
-                }
-            },
         }
     }
+}
+
+enum PendingSelect {
+    Event(Box<Result<StreamResponse, broadcast::error::RecvError>>),
+    Resolution(Result<InitialStreamResolution, oneshot::error::RecvError>),
 }
 
 const fn is_terminal_stream_event(event: &StreamResponse) -> bool {

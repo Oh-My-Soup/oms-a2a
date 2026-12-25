@@ -6,6 +6,7 @@ pub mod engine;
 pub mod executor;
 pub mod store;
 pub mod store_query;
+pub(crate) mod store_types;
 
 pub use auth::{CallerIdentity, MAX_AUTH_SCHEME_BYTES, MAX_CALLER_SCOPES, MAX_PRINCIPAL_BYTES};
 pub use engine::TaskRuntime;

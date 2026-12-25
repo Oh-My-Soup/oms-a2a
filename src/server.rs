@@ -13,6 +13,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -62,6 +63,15 @@ pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Default maximum concurrent client TCP/TLS connections served simultaneously.
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
 
+/// Default timeout for completing a client TLS handshake before dropping the connection.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for reading HTTP/1.1 request headers before closing the connection.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default timeout for collecting a bounded HTTP request body.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default HSTS `max-age` emitted whenever TLS is enabled (1 year).
 pub const DEFAULT_HSTS_MAX_AGE_SECS: u64 = 31_536_000;
 
@@ -86,6 +96,12 @@ pub struct A2aServerConfig {
     pub max_header_bytes: usize,
     /// Maximum simultaneous open connections (default 1024).
     pub max_concurrent_connections: usize,
+    /// Deadline for completing a client TLS handshake before dropping the connection (default 10s).
+    pub tls_handshake_timeout: Duration,
+    /// Deadline for reading HTTP/1.1 request headers (default 15s).
+    pub header_read_timeout: Duration,
+    /// Deadline for collecting a bounded request body (default 30s).
+    pub body_read_timeout: Duration,
     /// `Strict-Transport-Security` max-age seconds emitted when TLS is active.
     pub hsts_max_age_secs: u64,
     /// Optional TLS 1.3 / mTLS server configuration.
@@ -108,6 +124,9 @@ impl Default for A2aServerConfig {
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             hsts_max_age_secs: DEFAULT_HSTS_MAX_AGE_SECS,
             tls: None,
             jwks: None,
@@ -134,6 +153,9 @@ impl fmt::Debug for A2aServerConfig {
                 "max_concurrent_connections",
                 &self.max_concurrent_connections,
             )
+            .field("tls_handshake_timeout", &self.tls_handshake_timeout)
+            .field("header_read_timeout", &self.header_read_timeout)
+            .field("body_read_timeout", &self.body_read_timeout)
             .field("has_tls", &self.tls.is_some())
             .field("has_jwks", &self.jwks.is_some())
             .finish_non_exhaustive()
@@ -248,7 +270,12 @@ impl A2aServer {
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Some(tls_acc) = conn_acceptor {
-                                if let Ok(tls_stream) = tls_acc.accept(tcp_stream).await {
+                                if let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                                    conn_state.config.tls_handshake_timeout,
+                                    tls_acc.accept(tcp_stream),
+                                )
+                                .await
+                                {
                                     let client_cert = tls_stream
                                         .get_ref()
                                         .1
@@ -344,7 +371,7 @@ async fn serve_connection<S>(
         .http1()
         .timer(TokioTimer::new())
         .max_buf_size(max_header_bytes)
-        .header_read_timeout(std::time::Duration::from_secs(15));
+        .header_read_timeout(state.config.header_read_timeout);
     builder
         .http2()
         .max_header_list_size(u32::try_from(max_header_bytes).unwrap_or(64 * 1024))
@@ -434,7 +461,13 @@ async fn route_request(
         return not_found_response(hsts);
     };
 
-    // 3. Enforce inbound authentication BEFORE reading body or touching runtime state.
+    // 3. Enforce pre-authentication per-IP rate limit BEFORE invoking authenticator (defends
+    //    against unauthenticated JWT/JWKS/crypto DoS).
+    if let Err(err) = check_ip_rate_limit(state, peer_addr) {
+        return binding_error(binding, &err, hsts);
+    }
+
+    // 4. Enforce inbound authentication BEFORE reading body or touching runtime state.
     let auth_ctx = AuthContext {
         headers: req.headers(),
         query: query.as_deref(),
@@ -446,32 +479,74 @@ async fn route_request(
         Err(err) => return binding_error(binding, &err, hsts),
     };
 
-    // 4. Enforce per-caller rate limit.
+    // 5. Enforce post-authentication per-caller rate limit (scoped by tenant + auth scheme +
+    //    principal so distinct schemes cannot collide).
     if let Some(limiter) = &state.rate_limiter {
         let bucket_key = match caller.tenant() {
-            Some(tenant) => format!("{}:{}", tenant.as_str(), caller.principal()),
-            None => caller.principal().to_owned(),
+            Some(tenant) => format!(
+                "caller:{}:{}:{}",
+                tenant.as_str(),
+                caller.normalized_auth_scheme(),
+                caller.principal()
+            ),
+            None => format!(
+                "caller:default:{}:{}",
+                caller.normalized_auth_scheme(),
+                caller.principal()
+            ),
         };
         if let Err(err) = limiter.check_and_consume(&bucket_key) {
             return binding_error(binding, &err, hsts);
         }
     }
 
-    // 5. Collect bounded request body.
+    // 6. Collect bounded request body under explicit read deadline.
     let headers = req.headers().clone();
-    let body =
-        match collect_bounded_body(req.into_body(), state.config.max_request_body_bytes).await {
-            Ok(bytes) => bytes,
-            Err(err) => return binding_error(binding, &err, hsts),
-        };
+    let body = match tokio::time::timeout(
+        state.config.body_read_timeout,
+        collect_bounded_body(req.into_body(), state.config.max_request_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return binding_error(binding, &err, hsts),
+        Err(_) => {
+            let err = A2aError::InvalidRequest {
+                message: "request body read timed out".to_owned(),
+            };
+            return binding_error(binding, &err, hsts);
+        }
+    };
 
-    // 6. Dispatch to the matched binding.
+    // 7. Dispatch to the matched binding.
     match binding {
-        BindingKind::Grpc => handle_grpc_request(state, &caller, &path, &headers, body, hsts).await,
+        BindingKind::Grpc => {
+            handle_grpc_request(
+                state,
+                &caller,
+                &path,
+                &headers,
+                query.as_deref(),
+                body,
+                hsts,
+            )
+            .await
+        }
         BindingKind::JsonRpc => match jsonrpc_match {
             Ok(JsonRpcPathMatch::Matched {
                 tenant: path_tenant,
-            }) => handle_jsonrpc_request(state, &caller, &headers, path_tenant, body, hsts).await,
+            }) => {
+                handle_jsonrpc_request(
+                    state,
+                    &caller,
+                    &headers,
+                    query.as_deref(),
+                    path_tenant,
+                    body,
+                    hsts,
+                )
+                .await
+            }
             Err(err) => jsonrpc_error_response(&serde_json::Value::Null, &err, hsts),
             Ok(JsonRpcPathMatch::NotMatched) => not_found_response(hsts),
         },
@@ -528,6 +603,17 @@ fn match_jsonrpc_path(path: &str, configured_path: &str) -> Result<JsonRpcPathMa
         }
     }
     Ok(JsonRpcPathMatch::NotMatched)
+}
+
+pub(crate) async fn validate_server_push_url(
+    state: &ServerState,
+    url: &str,
+) -> Result<(), A2aError> {
+    if state.runtime.agent_card().capabilities.push_notifications != Some(true) {
+        return Err(A2aError::push_notification_not_supported());
+    }
+    let _validated = state.config.net_policy.validate_webhook_url(url).await?;
+    Ok(())
 }
 
 fn check_ip_rate_limit(state: &ServerState, peer_addr: SocketAddr) -> Result<(), A2aError> {

@@ -8,6 +8,7 @@ use std::{
     fmt,
     net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -16,11 +17,15 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder as AutoConnBuilder,
 };
 use sha2::{Digest as _, Sha256};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot},
+    task::JoinHandle,
+};
 
 use crate::{
     MEDIA_TYPE_A2A_JSON,
@@ -36,6 +41,18 @@ pub const DEFAULT_MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
 
 /// Default bounded capacity of the SHA-256 idempotency deduplication cache.
 pub const DEFAULT_MAX_DEDUPE_ENTRIES: usize = 4_096;
+
+/// Default maximum concurrent client connections accepted by [`PushWebhookReceiver`].
+pub const DEFAULT_MAX_CONCURRENT_WEBHOOK_CONNECTIONS: usize = 256;
+
+/// Default maximum HTTP header buffer / header-list size accepted by [`PushWebhookReceiver`] (64 KiB).
+pub const DEFAULT_MAX_WEBHOOK_HEADER_BYTES: usize = 64 * 1024;
+
+/// Default HTTP/1.1 header read deadline for [`PushWebhookReceiver`].
+pub const DEFAULT_WEBHOOK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default request body read deadline for [`PushWebhookReceiver`].
+pub const DEFAULT_WEBHOOK_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Async handler invoked for each verified, non-duplicate push notification event.
 #[async_trait]
@@ -59,6 +76,14 @@ pub struct PushReceiverConfig {
     pub rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
     /// Enforce explicit task ID allowlisting (default `true`; fail closed when enabled!).
     pub require_task_allowlist: bool,
+    /// Maximum simultaneous open webhook connections (default 256).
+    pub max_concurrent_connections: usize,
+    /// Maximum HTTP header buffer / header-list bytes (default 64 KiB).
+    pub max_header_bytes: usize,
+    /// Deadline for reading HTTP/1.1 request headers (default 15s).
+    pub header_read_timeout: Duration,
+    /// Deadline for collecting a bounded webhook request body (default 15s).
+    pub body_read_timeout: Duration,
 }
 
 impl Default for PushReceiverConfig {
@@ -70,6 +95,10 @@ impl Default for PushReceiverConfig {
             max_dedupe_entries: DEFAULT_MAX_DEDUPE_ENTRIES,
             rate_limiter: None,
             require_task_allowlist: true,
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_WEBHOOK_CONNECTIONS,
+            max_header_bytes: DEFAULT_MAX_WEBHOOK_HEADER_BYTES,
+            header_read_timeout: DEFAULT_WEBHOOK_HEADER_READ_TIMEOUT,
+            body_read_timeout: DEFAULT_WEBHOOK_BODY_READ_TIMEOUT,
         }
     }
 }
@@ -84,6 +113,13 @@ impl fmt::Debug for PushReceiverConfig {
             .field("max_dedupe_entries", &self.max_dedupe_entries)
             .field("has_rate_limiter", &self.rate_limiter.is_some())
             .field("require_task_allowlist", &self.require_task_allowlist)
+            .field(
+                "max_concurrent_connections",
+                &self.max_concurrent_connections,
+            )
+            .field("max_header_bytes", &self.max_header_bytes)
+            .field("header_read_timeout", &self.header_read_timeout)
+            .field("body_read_timeout", &self.body_read_timeout)
             .finish()
     }
 }
@@ -239,24 +275,35 @@ impl PushWebhookReceiver {
             }
         }
 
-        let body_bytes =
-            match collect_bounded_body(req.into_body(), self.config.max_body_bytes).await {
-                Ok(bytes) => bytes,
-                Err(A2aError::PayloadTooLarge { .. }) => {
-                    return json_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        r#"{"error":"webhook payload exceeds maximum permitted size"}"#,
-                        None,
-                    );
-                }
-                Err(_) => {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        r#"{"error":"failed reading webhook request body"}"#,
-                        None,
-                    );
-                }
-            };
+        let body_bytes = match tokio::time::timeout(
+            self.config.body_read_timeout,
+            collect_bounded_body(req.into_body(), self.config.max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(A2aError::PayloadTooLarge { .. })) => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    r#"{"error":"webhook payload exceeds maximum permitted size"}"#,
+                    None,
+                );
+            }
+            Ok(Err(_)) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"failed reading webhook request body"}"#,
+                    None,
+                );
+            }
+            Err(_) => {
+                return json_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    r#"{"error":"webhook request body read timed out"}"#,
+                    None,
+                );
+            }
+        };
 
         let event: StreamResponse = match serde_json::from_slice(&body_bytes) {
             Ok(ev) => ev,
@@ -337,6 +384,9 @@ impl PushWebhookReceiver {
         })?;
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let conn_limit = Arc::new(Semaphore::new(
+            self.config.max_concurrent_connections.max(1),
+        ));
         let receiver = Arc::clone(&self);
         let task = tokio::spawn(async move {
             loop {
@@ -347,8 +397,16 @@ impl PushWebhookReceiver {
                         let Ok((stream, peer_addr)) = accepted else {
                             continue;
                         };
+                        drop(stream.set_nodelay(true));
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let recv_conn = Arc::clone(&receiver);
                         tokio::spawn(async move {
+                            let _permit = permit;
+                            let max_header_bytes = recv_conn.config.max_header_bytes.max(8 * 1024);
+                            let header_timeout = recv_conn.config.header_read_timeout;
                             let io = TokioIo::new(stream);
                             let service = service_fn(move |req: Request<Incoming>| {
                                 let recv_req = Arc::clone(&recv_conn);
@@ -358,11 +416,19 @@ impl PushWebhookReceiver {
                                     )
                                 }
                             });
-                            drop(
-                                AutoConnBuilder::new(TokioExecutor::new())
-                                    .serve_connection(io, service)
-                                    .await,
-                            );
+                            let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+                            builder
+                                .http1()
+                                .timer(TokioTimer::new())
+                                .max_buf_size(max_header_bytes)
+                                .header_read_timeout(header_timeout);
+                            builder
+                                .http2()
+                                .max_header_list_size(
+                                    u32::try_from(max_header_bytes).unwrap_or(64 * 1024),
+                                )
+                                .max_frame_size(16 * 1024);
+                            drop(builder.serve_connection(io, service).await);
                         });
                     }
                 }

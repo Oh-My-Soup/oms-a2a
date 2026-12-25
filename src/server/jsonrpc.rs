@@ -9,6 +9,7 @@ use http::{HeaderMap, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    HEADER_A2A_EXTENSIONS,
     auth::is_authenticated_caller,
     compat::{
         A2aMethod, ProtocolVersion, V03MessageSendParams, V03StreamEvent, V03Task,
@@ -21,11 +22,14 @@ use crate::{
         ListTaskPushNotificationConfigsRequest, ListTasksRequest, PushConfigId, SendMessageRequest,
         SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TenantId,
     },
-    net_policy::{negotiate_a2a_version_headers, parse_a2a_extensions_headers},
+    net_policy::{
+        activated_extensions_header, negotiate_a2a_version, parse_a2a_extensions_headers,
+    },
     runtime::CallerIdentity,
     server::{
         ServerState,
         sse::{ChannelBody, spawn_sse_response},
+        validate_server_push_url,
     },
 };
 
@@ -58,6 +62,7 @@ pub(crate) async fn handle_jsonrpc_request(
     state: &Arc<ServerState>,
     caller: &CallerIdentity,
     headers: &HeaderMap,
+    query: Option<&str>,
     path_tenant: Option<TenantId>,
     body: Bytes,
     hsts_value: Option<&str>,
@@ -108,14 +113,11 @@ pub(crate) async fn handle_jsonrpc_request(
         Err(err) => return jsonrpc_error_response(&req_id, &err, hsts_value),
     };
 
-    let negotiated_version = match negotiate_a2a_version_headers(
-        headers,
-        &state.config.supported_versions,
-        method_version,
-    ) {
-        Ok(ver) => ver,
-        Err(err) => return jsonrpc_error_response(&req_id, &err, hsts_value),
-    };
+    let negotiated_version =
+        match negotiate_a2a_version(headers, query, &state.config.supported_versions) {
+            Ok(ver) => ver,
+            Err(err) => return jsonrpc_error_response(&req_id, &err, hsts_value),
+        };
 
     let requested_extensions = match parse_a2a_extensions_headers(headers) {
         Ok(exts) => exts,
@@ -127,6 +129,9 @@ pub(crate) async fn handle_jsonrpc_request(
     {
         return jsonrpc_error_response(&req_id, &err, hsts_value);
     }
+    let activated_ext =
+        activated_extensions_header(state.runtime.agent_card(), &requested_extensions);
+    let activated_ext_ref = activated_ext.as_deref();
 
     let use_v03_wire =
         method_version == ProtocolVersion::V0_3 || negotiated_version == ProtocolVersion::V0_3;
@@ -137,16 +142,22 @@ pub(crate) async fn handle_jsonrpc_request(
     match method {
         A2aMethod::SendMessage => {
             match dispatch_send_message(state, caller, params, path_tenant, use_v03_wire).await {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::SendStreamingMessage => {
             match prepare_send_message_request(state, params, path_tenant, use_v03_wire).await {
                 Ok(req) => match state.runtime.send_streaming_message(caller, req) {
-                    Ok(stream) => {
-                        build_jsonrpc_sse_stream(req_id, stream, use_v03_wire, hsts_value)
-                    }
+                    Ok(stream) => build_jsonrpc_sse_stream(
+                        req_id,
+                        stream,
+                        use_v03_wire,
+                        hsts_value,
+                        activated_ext_ref,
+                    ),
                     Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
                 },
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
@@ -154,17 +165,21 @@ pub(crate) async fn handle_jsonrpc_request(
         }
         A2aMethod::GetTask => {
             match dispatch_get_task(state, caller, params, path_tenant, use_v03_wire) {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::ListTasks => match dispatch_list_tasks(state, caller, params, path_tenant) {
-            Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+            Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref),
             Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
         },
         A2aMethod::CancelTask => {
             match dispatch_cancel_task(state, caller, params, path_tenant, use_v03_wire).await {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
@@ -172,7 +187,13 @@ pub(crate) async fn handle_jsonrpc_request(
             match parse_subscribe_request(params, path_tenant)
                 .and_then(|req| state.runtime.subscribe_to_task(caller, &req))
             {
-                Ok(stream) => build_jsonrpc_sse_stream(req_id, stream, use_v03_wire, hsts_value),
+                Ok(stream) => build_jsonrpc_sse_stream(
+                    req_id,
+                    stream,
+                    use_v03_wire,
+                    hsts_value,
+                    activated_ext_ref,
+                ),
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
@@ -180,31 +201,44 @@ pub(crate) async fn handle_jsonrpc_request(
             match dispatch_create_push_config(state, caller, params, path_tenant, use_v03_wire)
                 .await
             {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::GetTaskPushNotificationConfig => {
             match dispatch_get_push_config(state, caller, params, path_tenant, use_v03_wire) {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::ListTaskPushNotificationConfigs => {
             match dispatch_list_push_configs(state, caller, params, path_tenant, use_v03_wire) {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::DeleteTaskPushNotificationConfig => {
             match dispatch_delete_push_config(state, caller, params, path_tenant, use_v03_wire) {
-                Ok(()) => jsonrpc_success_response(&req_id, &serde_json::Value::Null, hsts_value),
+                Ok(()) => jsonrpc_success_response(
+                    &req_id,
+                    &serde_json::Value::Null,
+                    hsts_value,
+                    activated_ext_ref,
+                ),
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
         A2aMethod::GetExtendedAgentCard => {
             match dispatch_get_extended_card(state, caller, params, path_tenant, use_v03_wire) {
-                Ok(result) => jsonrpc_success_response(&req_id, &result, hsts_value),
+                Ok(result) => {
+                    jsonrpc_success_response(&req_id, &result, hsts_value, activated_ext_ref)
+                }
                 Err(err) => jsonrpc_error_response(&req_id, &err, hsts_value),
             }
         }
@@ -239,11 +273,7 @@ async fn prepare_send_message_request(
         .as_ref()
         .and_then(|cfg| cfg.task_push_notification_config.as_ref())
     {
-        let _validated = state
-            .config
-            .net_policy
-            .validate_webhook_url(&push_cfg.url)
-            .await?;
+        validate_server_push_url(state, &push_cfg.url).await?;
     }
     Ok(req)
 }
@@ -355,11 +385,7 @@ async fn dispatch_create_push_config(
     };
 
     merge_tenant(&mut cfg.tenant, path_tenant)?;
-    let _validated = state
-        .config
-        .net_policy
-        .validate_webhook_url(&cfg.url)
-        .await?;
+    validate_server_push_url(state, &cfg.url).await?;
     let created = state.runtime.create_push_notification_config(caller, cfg)?;
     if use_v03_wire {
         let v03 = V03TaskPushNotificationConfig::try_from(&created)?;
@@ -544,6 +570,7 @@ fn build_jsonrpc_sse_stream(
     stream: crate::runtime::TaskStream,
     use_v03_wire: bool,
     hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
 ) -> Response<ChannelBody> {
     let err_id = req_id.clone();
     spawn_sse_response(
@@ -578,6 +605,7 @@ fn build_jsonrpc_sse_stream(
                 .unwrap_or_else(|_| r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}"#.to_owned())
         },
         hsts_value,
+        activated_extensions,
     )
 }
 
@@ -585,6 +613,7 @@ fn jsonrpc_success_response(
     id: &serde_json::Value,
     result: &serde_json::Value,
     hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
 ) -> Response<ChannelBody> {
     let envelope = JsonRpcSuccessEnvelope {
         jsonrpc: "2.0",
@@ -597,6 +626,9 @@ fn jsonrpc_success_response(
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
     if let Some(hsts) = hsts_value {
         builder = builder.header(header::STRICT_TRANSPORT_SECURITY, hsts);
+    }
+    if let Some(exts) = activated_extensions {
+        builder = builder.header(HEADER_A2A_EXTENSIONS, exts);
     }
     builder
         .body(ChannelBody::from_bytes(bytes))

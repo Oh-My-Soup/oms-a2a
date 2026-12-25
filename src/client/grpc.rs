@@ -3,7 +3,7 @@
 //! `a2a-extensions` HTTP/2 metadata headers, and `grpc-status-details-bin` error decoding
 //! (Section 10).
 
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use http_body_util::BodyExt as _;
 use percent_encoding::percent_decode_str;
 
@@ -239,43 +239,62 @@ async fn call_unary(
     proto_bytes: &[u8],
 ) -> Result<Vec<u8>, A2aError> {
     let streamed = send_grpc_request(client, iface, method_name, proto_bytes).await?;
+    check_grpc_http_status(streamed.status, client.config().max_response_bytes)?;
     let initial_headers = streamed.headers.clone();
     let max_bytes = client.config().max_response_bytes;
+    let body_timeout = client.config().request_timeout;
     let StreamingHttpResponse {
         mut body,
         driver: _driver,
         ..
     } = streamed;
 
-    let mut data_buf = Vec::new();
-    let mut trailers: Option<HeaderMap> = None;
+    let read_result = tokio::time::timeout(body_timeout, async {
+        let mut data_buf = Vec::new();
+        let mut trailers: Option<HeaderMap> = None;
 
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|err| A2aError::Internal {
-            message: format!("gRPC HTTP/2 stream error: {err}"),
-        })?;
-        match frame.into_data() {
-            Ok(chunk) => {
-                let next_len = data_buf.len().checked_add(chunk.len()).ok_or_else(|| {
-                    A2aError::payload_too_large("gRPC response size overflow", max_bytes)
-                })?;
-                if next_len > max_bytes {
-                    return Err(A2aError::payload_too_large(
-                        "gRPC response exceeds maximum permitted size",
-                        max_bytes,
-                    ));
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|err| A2aError::Internal {
+                message: format!("gRPC HTTP/2 stream error: {err}"),
+            })?;
+            match frame.into_data() {
+                Ok(chunk) => {
+                    let next_len = data_buf.len().checked_add(chunk.len()).ok_or_else(|| {
+                        A2aError::payload_too_large("gRPC response size overflow", max_bytes)
+                    })?;
+                    if next_len > max_bytes {
+                        return Err(A2aError::payload_too_large(
+                            "gRPC response exceeds maximum permitted size",
+                            max_bytes,
+                        ));
+                    }
+                    data_buf.extend_from_slice(&chunk);
                 }
-                data_buf.extend_from_slice(&chunk);
-            }
-            Err(frame) => {
-                if let Ok(tr) = frame.into_trailers() {
-                    trailers = Some(tr);
+                Err(frame) => {
+                    if let Ok(tr) = frame.into_trailers() {
+                        trailers = Some(tr);
+                    }
                 }
             }
         }
-    }
+        Ok((data_buf, trailers))
+    })
+    .await
+    .map_err(|_| A2aError::Internal {
+        message: "gRPC unary response body read timed out".to_owned(),
+    })??;
 
-    let status_headers = trailers.as_ref().unwrap_or(&initial_headers);
+    let (data_buf, trailers) = read_result;
+    let status_headers = match trailers.as_ref() {
+        Some(tr) if tr.contains_key(HEADER_GRPC_STATUS) => tr,
+        _ if initial_headers.contains_key(HEADER_GRPC_STATUS) => &initial_headers,
+        _ => {
+            return Err(A2aError::Internal {
+                message: "gRPC unary response missing required grpc-status header/trailer"
+                    .to_owned(),
+            });
+        }
+    };
     check_grpc_status_headers(status_headers)?;
     decode_grpc_frame(&data_buf, max_bytes)
 }
@@ -287,11 +306,17 @@ async fn open_grpc_stream(
     proto_bytes: &[u8],
 ) -> Result<ClientEventStream, A2aError> {
     let streamed = send_grpc_request(client, iface, method_name, proto_bytes).await?;
+    check_grpc_http_status(streamed.status, client.config().max_response_bytes)?;
     // Check Trailers-Only immediate error header before returning the stream handle.
-    if streamed.headers.contains_key(HEADER_GRPC_STATUS) {
+    let saw_initial_grpc_status = streamed.headers.contains_key(HEADER_GRPC_STATUS);
+    if saw_initial_grpc_status {
         check_grpc_status_headers(&streamed.headers)?;
     }
-    let reader = GrpcStreamReader::new(streamed, client.config().max_stream_frame_bytes);
+    let reader = GrpcStreamReader::new(
+        streamed,
+        client.config().max_stream_frame_bytes,
+        saw_initial_grpc_status,
+    );
     Ok(ClientEventStream::from_grpc(
         reader,
         client.config().max_stream_events,
@@ -344,15 +369,21 @@ pub(crate) struct GrpcStreamReader {
     buf: Vec<u8>,
     max_frame_bytes: usize,
     done: bool,
+    saw_grpc_status: bool,
 }
 
 impl GrpcStreamReader {
-    fn new(response: StreamingHttpResponse, max_frame_bytes: usize) -> Self {
+    fn new(
+        response: StreamingHttpResponse,
+        max_frame_bytes: usize,
+        saw_initial_grpc_status: bool,
+    ) -> Self {
         Self {
             response,
             buf: Vec::new(),
             max_frame_bytes: max_frame_bytes.max(1_024),
             done: false,
+            saw_grpc_status: saw_initial_grpc_status,
         }
     }
 
@@ -387,7 +418,16 @@ impl GrpcStreamReader {
                     Err(frame) => {
                         if let Ok(trailers) = frame.into_trailers() {
                             self.done = true;
-                            check_grpc_status_headers(&trailers)?;
+                            if trailers.contains_key(HEADER_GRPC_STATUS) {
+                                self.saw_grpc_status = true;
+                                check_grpc_status_headers(&trailers)?;
+                            } else if !self.saw_grpc_status {
+                                return Err(A2aError::Internal {
+                                    message:
+                                        "gRPC stream trailers missing required grpc-status header"
+                                            .to_owned(),
+                                });
+                            }
                         }
                     }
                 },
@@ -401,6 +441,12 @@ impl GrpcStreamReader {
                     self.done = true;
                     if !self.buf.is_empty() {
                         return Err(A2aError::codec("truncated gRPC frame at end of stream"));
+                    }
+                    if !self.saw_grpc_status {
+                        return Err(A2aError::Internal {
+                            message: "gRPC stream terminated without required grpc-status trailer"
+                                .to_owned(),
+                        });
                     }
                     return Ok(None);
                 }
@@ -446,14 +492,51 @@ impl GrpcStreamReader {
     }
 }
 
+fn check_grpc_http_status(status: StatusCode, max_bytes: usize) -> Result<(), A2aError> {
+    if status == StatusCode::OK {
+        return Ok(());
+    }
+    let code = status.as_u16();
+    Err(match status {
+        StatusCode::UNAUTHORIZED => A2aError::Unauthenticated {
+            message: format!("gRPC endpoint returned HTTP {code}"),
+            challenge: None,
+        },
+        StatusCode::FORBIDDEN => A2aError::PermissionDenied {
+            message: format!("gRPC endpoint returned HTTP {code}"),
+            required_scope: None,
+        },
+        StatusCode::TOO_MANY_REQUESTS => A2aError::RateLimited {
+            message: format!("gRPC endpoint returned HTTP {code}"),
+            retry_after_secs: None,
+        },
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            A2aError::payload_too_large(format!("gRPC endpoint returned HTTP {code}"), max_bytes)
+        }
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            A2aError::content_type_not_supported(format!("HTTP {code}"))
+        }
+        StatusCode::BAD_REQUEST => A2aError::InvalidRequest {
+            message: format!("gRPC endpoint returned HTTP {code}"),
+        },
+        _ => A2aError::Internal {
+            message: format!("gRPC HTTP/2 endpoint returned unexpected HTTP status {code}"),
+        },
+    })
+}
+
 fn check_grpc_status_headers(headers: &HeaderMap) -> Result<(), A2aError> {
     let Some(status_raw) = headers
         .get(HEADER_GRPC_STATUS)
         .and_then(|val| val.to_str().ok())
     else {
-        return Ok(());
+        return Err(A2aError::Internal {
+            message: "gRPC response missing required grpc-status header/trailer".to_owned(),
+        });
     };
-    let code_num: i32 = status_raw.trim().parse().unwrap_or(13);
+    let code_num: i32 = status_raw.trim().parse().map_err(|_| A2aError::Internal {
+        message: format!("gRPC response contains non-integer grpc-status `{status_raw}`"),
+    })?;
     if code_num == 0 {
         return Ok(());
     }

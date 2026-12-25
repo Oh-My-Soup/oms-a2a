@@ -1,8 +1,11 @@
-//! Query, cursor-paginated `ListTasks`, subscription snapshot, cancellation, and push
-//! notification CRUD operations on [`TaskStore`].
+//! Query, HMAC-authenticated opaque cursor-paginated `ListTasks`, subscription snapshot,
+//! cancellation, and push notification CRUD operations on [`TaskStore`].
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use tokio::sync::broadcast;
 
 use crate::{
@@ -18,10 +21,16 @@ use crate::{
         auth::CallerIdentity,
         store::{
             DEFAULT_LIST_TASKS_PAGE_SIZE, MAX_LIST_TASKS_PAGE_SIZE, MIN_LIST_TASKS_PAGE_SIZE,
-            StoredTask, TaskStore, TurnProgress, validate_history_length, validate_push_config_url,
+            StoredTask, TaskStore, TurnProgress, validate_history_length,
         },
     },
 };
+
+/// Nonce size (in bytes) prepended to opaque encrypted+MACed `ListTasks` pagination tokens.
+const CURSOR_NONCE_LEN: usize = 12;
+
+/// HMAC-SHA256 authentication tag size (in bytes) appended to `ListTasks` pagination tokens.
+const CURSOR_TAG_LEN: usize = 32;
 
 impl TaskStore {
     /// Retrieve an authorized task (`GetTask`, Section 3.1.3).
@@ -39,13 +48,14 @@ impl TaskStore {
         caller.authorize_task_owner(
             &request.id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
         Ok(stored.to_task(request.history_length, None))
     }
 
-    /// List authorized tasks with cursor-based pagination and descending timestamp sort
-    /// (`ListTasks`, Section 3.1.4 & Section 13.1).
+    /// List authorized tasks with opaque, HMAC-authenticated cursor pagination and descending
+    /// timestamp sort (`ListTasks`, Section 3.1.4 & Section 13.1).
     pub fn list_tasks(
         &self,
         caller: &CallerIdentity,
@@ -77,9 +87,10 @@ impl TaskStore {
                 ));
             }
         }
+        let scope_context = cursor_binding_context(caller, request);
         let cursor = match request.page_token.as_deref() {
             None | Some("") => None,
-            Some(raw) => match ListTasksCursor::decode(raw) {
+            Some(raw) => match ListTasksCursor::decode(raw, &self.cursor_mac_key, &scope_context) {
                 Ok(parsed) => Some(parsed),
                 Err(reason) => {
                     violations.push(FieldViolation::new("pageToken", reason));
@@ -91,18 +102,30 @@ impl TaskStore {
             return Err(A2aError::invalid_params("Invalid parameters", violations));
         }
 
+        // Anonymous callers never enumerate tasks across requests.
+        if !caller.is_authenticated() {
+            return Ok(ListTasksResponse {
+                tasks: Vec::new(),
+                next_page_token: String::new(),
+                page_size,
+                total_size: 0,
+            });
+        }
+
         let include_artifacts = request.include_artifacts.unwrap_or(false);
         let status_filter = request
             .status
             .filter(|state| *state != TaskState::Unspecified);
+        let caller_scheme = caller.normalized_auth_scheme();
 
         let inner = self.lock()?;
-        // Section 13.1: enforce caller authorization scoping FIRST before any filter or count.
+        // Section 13.1: enforce caller + scheme + tenant scoping FIRST before any filter or count.
         let mut authorized: Vec<&StoredTask> = inner
             .tasks
             .values()
             .filter(|stored| {
                 stored.owner_tenant.as_ref() == caller.tenant()
+                    && stored.owner_auth_scheme == caller_scheme
                     && stored.owner_principal == caller.principal()
             })
             .filter(|stored| {
@@ -162,7 +185,7 @@ impl TaskStore {
                     seq: last.updated_seq,
                     id: last.id.as_str().to_owned(),
                 }
-                .encode()?
+                .encode(&self.cursor_mac_key, &scope_context)?
             } else {
                 String::new()
             }
@@ -199,6 +222,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
         if stored.status.state.is_terminal() {
@@ -212,7 +236,8 @@ impl TaskStore {
         Ok((snapshot, receiver))
     }
 
-    /// Signal cancellation and transition an authorized cancelable task to `TASK_STATE_CANCELED`.
+    /// Signal cancellation and transition an authorized cancelable task to `TASK_STATE_CANCELED`,
+    /// scrubbing stored push notification credentials after dispatching the final terminal event.
     pub(crate) fn cancel_task(
         &self,
         caller: &CallerIdentity,
@@ -229,6 +254,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
         if !stored.status.state.is_cancelable() {
@@ -243,6 +269,7 @@ impl TaskStore {
         stored.status = canceled_status.clone();
         stored.updated_seq = seq;
         stored.has_emitted_update = true;
+        stored.has_emitted_status_update = true;
 
         let event = TaskStatusUpdateEvent {
             task_id: stored.id.clone(),
@@ -256,9 +283,12 @@ impl TaskStore {
             turn_seq: stored.turn_seq,
             state: TaskState::Canceled,
             has_emitted_update: true,
+            has_emitted_status_update: true,
+            active_execution: stored.active_execution,
         });
         let push_configs: Vec<TaskPushNotificationConfig> =
             stored.push_configs.values().cloned().collect();
+        stored.scrub_push_credentials();
         let snapshot = stored.to_task(None, None);
         drop(inner);
         self.dispatch_push_event(push_configs, stream_event);
@@ -279,7 +309,7 @@ impl TaskStore {
             )
         })?;
         caller.check_request_tenant(config.tenant.as_ref(), Some(&task_id))?;
-        validate_push_config_url(&config.url)?;
+        self.validate_push_config_url(&config.url)?;
 
         let mut inner = self.lock()?;
         let Some(stored) = inner.tasks.get_mut(&task_id) else {
@@ -288,6 +318,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             &task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
 
@@ -307,7 +338,13 @@ impl TaskStore {
         config.id = Some(config_id.clone());
         config.task_id = Some(task_id);
         config.tenant = caller.tenant().cloned();
-        stored.push_configs.insert(config_id, config.clone());
+        let mut persisted = config.clone();
+        if stored.status.state.is_terminal() {
+            // Never retain webhook credentials on a task that has already terminated.
+            persisted.token = None;
+            persisted.authentication = None;
+        }
+        stored.push_configs.insert(config_id, persisted);
         Ok(config)
     }
 
@@ -325,6 +362,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             &request.task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
         stored
@@ -363,6 +401,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             &request.task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
 
@@ -408,6 +447,7 @@ impl TaskStore {
         caller.authorize_task_owner(
             &request.task_id,
             stored.owner_tenant.as_ref(),
+            &stored.owner_auth_scheme,
             &stored.owner_principal,
         )?;
         stored.push_configs.remove(&request.id);
@@ -424,20 +464,137 @@ struct ListTasksCursor {
 }
 
 impl ListTasksCursor {
-    fn encode(&self) -> Result<String, A2aError> {
-        let json = serde_json::to_vec(self).map_err(|err| A2aError::Internal {
+    /// Encode as an opaque, stream-masked, HMAC-SHA256-authenticated token bound to `context`
+    /// (preventing plaintext `seq` leakage, cursor forgery, and cross-caller replay).
+    fn encode(&self, mac_key: &[u8; 32], context: &[u8]) -> Result<String, A2aError> {
+        let plaintext = serde_json::to_vec(self).map_err(|err| A2aError::Internal {
             message: format!("failed encoding ListTasks cursor: {err}"),
         })?;
-        Ok(URL_SAFE_NO_PAD.encode(json))
+        let mut nonce = [0_u8; CURSOR_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+
+        let ciphertext = xor_cursor_stream(&plaintext, mac_key, &nonce);
+        let tag = compute_cursor_mac(mac_key, &nonce, &ciphertext, context);
+
+        let total_cap = CURSOR_NONCE_LEN
+            .saturating_add(ciphertext.len())
+            .saturating_add(CURSOR_TAG_LEN);
+        let mut token_bytes = Vec::with_capacity(total_cap);
+        token_bytes.extend_from_slice(&nonce);
+        token_bytes.extend_from_slice(&ciphertext);
+        token_bytes.extend_from_slice(&tag);
+        Ok(URL_SAFE_NO_PAD.encode(token_bytes))
     }
 
-    fn decode(token: &str) -> Result<Self, String> {
+    fn decode(token: &str, mac_key: &[u8; 32], context: &[u8]) -> Result<Self, String> {
         if token.len() > 1_024 {
             return Err("pageToken exceeds maximum permitted length".to_owned());
         }
         let bytes = URL_SAFE_NO_PAD
             .decode(token)
             .map_err(|_err| "malformed base64url pageToken".to_owned())?;
-        serde_json::from_slice(&bytes).map_err(|_err| "malformed JSON pageToken".to_owned())
+        let min_len = CURSOR_NONCE_LEN
+            .saturating_add(CURSOR_TAG_LEN)
+            .saturating_add(2);
+        if bytes.len() < min_len {
+            return Err("invalid or truncated pageToken".to_owned());
+        }
+        let nonce_slice = bytes
+            .get(..CURSOR_NONCE_LEN)
+            .ok_or_else(|| "invalid pageToken nonce".to_owned())?;
+        let nonce: [u8; CURSOR_NONCE_LEN] = nonce_slice
+            .try_into()
+            .map_err(|_| "invalid pageToken nonce".to_owned())?;
+        let tag_start = bytes.len().saturating_sub(CURSOR_TAG_LEN);
+        let ciphertext = bytes
+            .get(CURSOR_NONCE_LEN..tag_start)
+            .ok_or_else(|| "invalid pageToken payload".to_owned())?;
+        let provided_tag = bytes
+            .get(tag_start..)
+            .ok_or_else(|| "invalid pageToken tag".to_owned())?;
+
+        let expected_tag = compute_cursor_mac(mac_key, &nonce, ciphertext, context);
+        if !bool::from(provided_tag.ct_eq(&expected_tag)) {
+            return Err("invalid or tampered pageToken".to_owned());
+        }
+
+        let plaintext = xor_cursor_stream(ciphertext, mac_key, &nonce);
+        serde_json::from_slice(&plaintext).map_err(|_err| "malformed pageToken payload".to_owned())
     }
+}
+
+fn cursor_binding_context(caller: &CallerIdentity, request: &ListTasksRequest) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-a2a-list-tasks-cursor-v1\0");
+    if let Some(tenant) = caller.tenant() {
+        hasher.update(tenant.as_str().as_bytes());
+    }
+    hasher.update([0]);
+    hasher.update(caller.normalized_auth_scheme().as_bytes());
+    hasher.update([0]);
+    hasher.update(caller.principal().as_bytes());
+    hasher.update([0]);
+    if let Some(cid) = &request.context_id {
+        hasher.update(cid.as_str().as_bytes());
+    }
+    hasher.update([0]);
+    if let Some(st) = request.status.filter(|val| *val != TaskState::Unspecified) {
+        hasher.update(st.as_proto_name().as_bytes());
+    }
+    hasher.update([0]);
+    if let Some(after) = request.status_timestamp_after {
+        hasher.update(after.seconds().to_be_bytes());
+        hasher.update(after.nanos().to_be_bytes());
+    }
+    hasher.finalize().to_vec()
+}
+
+fn xor_cursor_stream(input: &[u8], key: &[u8; 32], nonce: &[u8; CURSOR_NONCE_LEN]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut block_idx: u32 = 0;
+    for chunk in input.chunks(32) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"oms-a2a-cursor-mask\0");
+        hasher.update(key);
+        hasher.update(nonce);
+        hasher.update(block_idx.to_be_bytes());
+        let mask = hasher.finalize();
+        for (idx, byte) in chunk.iter().enumerate() {
+            let mask_byte = mask.get(idx).copied().unwrap_or(0);
+            out.push(byte ^ mask_byte);
+        }
+        block_idx = block_idx.saturating_add(1);
+    }
+    out
+}
+
+/// RFC 2104 HMAC-SHA256 implemented over `sha2::Sha256`.
+fn compute_cursor_mac(
+    key: &[u8; 32],
+    nonce: &[u8; CURSOR_NONCE_LEN],
+    ciphertext: &[u8],
+    context: &[u8],
+) -> [u8; 32] {
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    for (idx, key_byte) in key.iter().enumerate() {
+        if let Some(slot) = ipad.get_mut(idx) {
+            *slot ^= *key_byte;
+        }
+        if let Some(slot) = opad.get_mut(idx) {
+            *slot ^= *key_byte;
+        }
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(nonce);
+    inner.update(ciphertext);
+    inner.update(context);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }

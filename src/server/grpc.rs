@@ -13,8 +13,9 @@ use prost::Message as _;
 use tokio::sync::mpsc;
 
 use crate::{
+    HEADER_A2A_EXTENSIONS,
     auth::is_authenticated_caller,
-    compat::{A2aMethod, ProtocolVersion},
+    compat::A2aMethod,
     error::A2aError,
     model::{
         AgentCard, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
@@ -23,7 +24,9 @@ use crate::{
         ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse,
         StreamResponse, SubscribeToTaskRequest, Task, TaskPushNotificationConfig,
     },
-    net_policy::{negotiate_a2a_version_headers, parse_a2a_extensions_headers},
+    net_policy::{
+        activated_extensions_header, negotiate_a2a_version, parse_a2a_extensions_headers,
+    },
     proto::{
         ProtoAgentCard, ProtoCancelTaskRequest, ProtoDeleteTaskPushNotificationConfigRequest,
         ProtoEmpty, ProtoGetExtendedAgentCardRequest, ProtoGetTaskPushNotificationConfigRequest,
@@ -37,6 +40,7 @@ use crate::{
     server::{
         ServerState,
         sse::{ChannelBody, STREAM_BODY_CHANNEL_CAPACITY},
+        validate_server_push_url,
     },
     transport::{decode_grpc_frame, encode_grpc_frame},
 };
@@ -67,6 +71,7 @@ pub(crate) async fn handle_grpc_request(
     caller: &CallerIdentity,
     path: &str,
     headers: &HeaderMap,
+    query: Option<&str>,
     body: Bytes,
     hsts_value: Option<&str>,
 ) -> Response<ChannelBody> {
@@ -74,11 +79,7 @@ pub(crate) async fn handle_grpc_request(
         return grpc_error_response(&err, hsts_value);
     }
 
-    if let Err(err) = negotiate_a2a_version_headers(
-        headers,
-        &state.config.supported_versions,
-        ProtocolVersion::V1_0,
-    ) {
+    if let Err(err) = negotiate_a2a_version(headers, query, &state.config.supported_versions) {
         return grpc_error_response(&err, hsts_value);
     }
 
@@ -92,6 +93,9 @@ pub(crate) async fn handle_grpc_request(
     {
         return grpc_error_response(&err, hsts_value);
     }
+    let activated_ext =
+        activated_extensions_header(state.runtime.agent_card(), &requested_extensions);
+    let activated_ext_ref = activated_ext.as_deref();
 
     let method_name = path.strip_prefix(GRPC_SERVICE_PREFIX).unwrap_or_default();
     let Some(method) = A2aMethod::from_v1_name(method_name) else {
@@ -118,17 +122,13 @@ pub(crate) async fn handle_grpc_request(
                     .as_ref()
                     .and_then(|cfg| cfg.task_push_notification_config.as_ref())
                 {
-                    let _validated = state
-                        .config
-                        .net_policy
-                        .validate_webhook_url(&push_cfg.url)
-                        .await?;
+                    validate_server_push_url(state, &push_cfg.url).await?;
                 }
                 let resp = state.runtime.send_message(caller, req).await?;
                 encode_domain::<SendMessageResponse, ProtoSendMessageResponse>(&resp)
             }
             .await;
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::SendStreamingMessage => {
             let stream_res = async {
@@ -139,17 +139,13 @@ pub(crate) async fn handle_grpc_request(
                     .as_ref()
                     .and_then(|cfg| cfg.task_push_notification_config.as_ref())
                 {
-                    let _validated = state
-                        .config
-                        .net_policy
-                        .validate_webhook_url(&push_cfg.url)
-                        .await?;
+                    validate_server_push_url(state, &push_cfg.url).await?;
                 }
                 state.runtime.send_streaming_message(caller, req)
             }
             .await;
             match stream_res {
-                Ok(stream) => grpc_stream_response(stream, hsts_value),
+                Ok(stream) => grpc_stream_response(stream, hsts_value, activated_ext_ref),
                 Err(err) => grpc_error_response(&err, hsts_value),
             }
         }
@@ -157,13 +153,13 @@ pub(crate) async fn handle_grpc_request(
             let result = decode_domain::<GetTaskRequest, ProtoGetTaskRequest>(&proto_bytes)
                 .and_then(|req| state.runtime.get_task(caller, &req))
                 .and_then(|task| encode_domain::<Task, ProtoTask>(&task));
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::ListTasks => {
             let result = decode_domain::<ListTasksRequest, ProtoListTasksRequest>(&proto_bytes)
                 .and_then(|req| state.runtime.list_tasks(caller, &req))
                 .and_then(|resp| encode_domain::<ListTasksResponse, ProtoListTasksResponse>(&resp));
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::CancelTask => {
             let result = async {
@@ -173,14 +169,14 @@ pub(crate) async fn handle_grpc_request(
                 encode_domain::<Task, ProtoTask>(&task)
             }
             .await;
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::SubscribeToTask => {
             let stream_res =
                 decode_domain::<SubscribeToTaskRequest, ProtoSubscribeToTaskRequest>(&proto_bytes)
                     .and_then(|req| state.runtime.subscribe_to_task(caller, &req));
             match stream_res {
-                Ok(stream) => grpc_stream_response(stream, hsts_value),
+                Ok(stream) => grpc_stream_response(stream, hsts_value, activated_ext_ref),
                 Err(err) => grpc_error_response(&err, hsts_value),
             }
         }
@@ -190,18 +186,14 @@ pub(crate) async fn handle_grpc_request(
                     TaskPushNotificationConfig,
                     ProtoTaskPushNotificationConfig,
                 >(&proto_bytes)?;
-                let _validated = state
-                    .config
-                    .net_policy
-                    .validate_webhook_url(&cfg.url)
-                    .await?;
+                validate_server_push_url(state, &cfg.url).await?;
                 let created = state.runtime.create_push_notification_config(caller, cfg)?;
                 encode_domain::<TaskPushNotificationConfig, ProtoTaskPushNotificationConfig>(
                     &created,
                 )
             }
             .await;
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::GetTaskPushNotificationConfig => {
             let result = decode_domain::<
@@ -212,7 +204,7 @@ pub(crate) async fn handle_grpc_request(
             .and_then(|cfg| {
                 encode_domain::<TaskPushNotificationConfig, ProtoTaskPushNotificationConfig>(&cfg)
             });
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::ListTaskPushNotificationConfigs => {
             let result = decode_domain::<
@@ -226,7 +218,7 @@ pub(crate) async fn handle_grpc_request(
                     ProtoListTaskPushNotificationConfigsResponse,
                 >(&resp)
             });
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::DeleteTaskPushNotificationConfig => {
             let result = decode_domain::<
@@ -235,7 +227,7 @@ pub(crate) async fn handle_grpc_request(
             >(&proto_bytes)
             .and_then(|req| state.runtime.delete_push_notification_config(caller, &req))
             .map(|()| ProtoEmpty {}.encode_to_vec());
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
         A2aMethod::GetExtendedAgentCard => {
             let result = (|| {
@@ -253,7 +245,7 @@ pub(crate) async fn handle_grpc_request(
                 let card = state.runtime.get_extended_agent_card(caller, &req)?;
                 encode_domain::<AgentCard, ProtoAgentCard>(&card)
             })();
-            grpc_unary_result(result, hsts_value)
+            grpc_unary_result(result, hsts_value, activated_ext_ref)
         }
     }
 }
@@ -261,6 +253,7 @@ pub(crate) async fn handle_grpc_request(
 fn grpc_unary_result(
     result: Result<Vec<u8>, A2aError>,
     hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
 ) -> Response<ChannelBody> {
     match result {
         Ok(proto_bytes) => match encode_grpc_frame(&proto_bytes) {
@@ -271,7 +264,11 @@ fn grpc_unary_result(
                         drop(tx.send(Frame::trailers(grpc_ok_trailers())).await);
                     }
                 });
-                build_grpc_http_response(ChannelBody::from_receiver(rx), hsts_value)
+                build_grpc_http_response(
+                    ChannelBody::from_receiver(rx),
+                    hsts_value,
+                    activated_extensions,
+                )
             }
             Err(err) => grpc_error_response(&err, hsts_value),
         },
@@ -279,7 +276,11 @@ fn grpc_unary_result(
     }
 }
 
-fn grpc_stream_response(mut stream: TaskStream, hsts_value: Option<&str>) -> Response<ChannelBody> {
+fn grpc_stream_response(
+    mut stream: TaskStream,
+    hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
+) -> Response<ChannelBody> {
     let (tx, rx) = mpsc::channel::<Frame<Bytes>>(STREAM_BODY_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         loop {
@@ -310,7 +311,11 @@ fn grpc_stream_response(mut stream: TaskStream, hsts_value: Option<&str>) -> Res
             }
         }
     });
-    build_grpc_http_response(ChannelBody::from_receiver(rx), hsts_value)
+    build_grpc_http_response(
+        ChannelBody::from_receiver(rx),
+        hsts_value,
+        activated_extensions,
+    )
 }
 
 /// Format an [`A2aError`] as a gRPC HTTP/2 Trailers-Only response carrying `grpc-status`,
@@ -334,12 +339,19 @@ pub(crate) fn grpc_error_response(
         .unwrap_or_else(|_| Response::new(ChannelBody::empty()))
 }
 
-fn build_grpc_http_response(body: ChannelBody, hsts_value: Option<&str>) -> Response<ChannelBody> {
+fn build_grpc_http_response(
+    body: ChannelBody,
+    hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
+) -> Response<ChannelBody> {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/grpc");
     if let Some(hsts) = hsts_value {
         builder = builder.header(header::STRICT_TRANSPORT_SECURITY, hsts);
+    }
+    if let Some(exts) = activated_extensions {
+        builder = builder.header(HEADER_A2A_EXTENSIONS, exts);
     }
     builder
         .body(body)

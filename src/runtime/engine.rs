@@ -1,10 +1,11 @@
 //! Stateful multi-tenant A2A v1.0.1 task runtime orchestrating capability checks, caller
-//! authorization scoping, blocking vs `returnImmediately` execution, live event streaming,
-//! subscription snapshots, cancellation propagation, and push notification management.
+//! authorization scoping, bounded concurrency, panic supervision, blocking vs `returnImmediately`
+//! execution, live event streaming, subscription snapshots, cancellation propagation, and push
+//! notification management.
 
 use std::sync::Arc;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::{
     error::A2aError,
@@ -12,16 +13,21 @@ use crate::{
         AgentCard, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest, ExtensionUri,
         GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
         ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
-        ListTasksRequest, ListTasksResponse, Message, Role, SendMessageRequest,
-        SendMessageResponse, SubscribeToTaskRequest, Task, TaskPushNotificationConfig,
+        ListTasksRequest, ListTasksResponse, Message, Role, SendMessageConfiguration,
+        SendMessageRequest, SendMessageResponse, SubscribeToTaskRequest, Task,
+        TaskPushNotificationConfig, TaskState,
     },
+    net_policy::NetPolicy,
     runtime::{
         auth::CallerIdentity,
         executor::{
             A2aExecutor, CancellationHandle, ExecutionContext, ExecutionOutcome,
             InitialStreamResolution, TaskEventSink, TaskStream,
         },
-        store::{PrepareTurnParams, RuntimeLimits, TaskStore, TurnPreparation},
+        store::{
+            IdempotentReplay, PrepareTurnParams, RuntimeLimits, TaskStore, TurnPreparation,
+            TurnProgress, compute_request_fingerprint,
+        },
     },
 };
 
@@ -31,6 +37,7 @@ pub struct TaskRuntime {
     extended_agent_card: Option<AgentCard>,
     executor: Arc<dyn A2aExecutor>,
     store: Arc<TaskStore>,
+    execution_semaphore: Arc<Semaphore>,
 }
 
 impl TaskRuntime {
@@ -42,12 +49,23 @@ impl TaskRuntime {
         executor: Arc<dyn A2aExecutor>,
         limits: RuntimeLimits,
     ) -> Self {
+        let max_exec = limits.max_concurrent_executions.max(1);
         Self {
             agent_card,
             extended_agent_card,
             executor,
             store: Arc::new(TaskStore::new(limits)),
+            execution_semaphore: Arc::new(Semaphore::new(max_exec)),
         }
+    }
+
+    /// Override the [`NetPolicy`] enforced by [`TaskStore`] when validating push notification
+    /// webhook URLs (defaults to strict production [`NetPolicy::strict`]).
+    pub fn with_net_policy(mut self, net_policy: NetPolicy) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store) {
+            store.net_policy = net_policy;
+        }
+        self
     }
 
     /// Borrow the public [`AgentCard`] advertised by this runtime.
@@ -90,18 +108,12 @@ impl TaskRuntime {
     }
 
     /// Handle `SendMessage` (Section 3.1.1 & Section 3.2.2).
-    ///
-    /// - When `configuration.return_immediately` is `true`, creates/updates the task, spawns the
-    ///   executor in the background, and returns immediately with the task snapshot.
-    /// - When `return_immediately` is `false` (default), waits until the task reaches a terminal
-    ///   (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted (`INPUT_REQUIRED`,
-    ///   `AUTH_REQUIRED`) state, or until the executor returns a direct `Message` or finishes.
     pub async fn send_message(
         &self,
         caller: &CallerIdentity,
         request: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2aError> {
-        self.validate_incoming_message(&request.message)?;
+        self.validate_incoming_message(&request.message, request.configuration.as_ref())?;
         let cfg = request.configuration.as_ref();
         if cfg
             .and_then(|val| val.task_push_notification_config.as_ref())
@@ -113,6 +125,8 @@ impl TaskRuntime {
         let history_length = cfg.and_then(|val| val.history_length);
         let return_immediately = cfg.is_some_and(|val| val.return_immediately);
         let initial_push = cfg.and_then(|val| val.task_push_notification_config.as_ref());
+        let request_fingerprint =
+            compute_request_fingerprint(&request.message, request.metadata.as_ref());
 
         let prepared = match self.store.prepare_turn(&PrepareTurnParams {
             caller,
@@ -122,7 +136,28 @@ impl TaskRuntime {
             metadata: request.metadata.as_ref(),
             history_length,
         })? {
-            TurnPreparation::IdempotentReplay(resp) => return Ok(*resp),
+            TurnPreparation::IdempotentReplay(replay) => match *replay {
+                IdempotentReplay::DirectMessage(msg) => {
+                    return Ok(SendMessageResponse::Message(*msg));
+                }
+                IdempotentReplay::Task {
+                    task_id,
+                    snapshot,
+                    mut progress_rx,
+                    events_rx: _,
+                } => {
+                    if return_immediately
+                        || snapshot.status.state.is_terminal()
+                        || snapshot.status.state.is_interrupted()
+                    {
+                        return Ok(SendMessageResponse::Task(*snapshot));
+                    }
+                    let task = self
+                        .wait_for_replayed_task(&task_id, history_length, &mut progress_rx)
+                        .await?;
+                    return Ok(SendMessageResponse::Task(task));
+                }
+            },
             TurnPreparation::Prepared(turn) => *turn,
         };
 
@@ -130,6 +165,19 @@ impl TaskRuntime {
         let turn_seq = prepared.turn_seq;
         let is_continuation = prepared.is_continuation;
         let message_id = request.message.message_id.clone();
+
+        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).try_acquire_owned() else {
+            self.store.finish_execution_turn(&task_id);
+            if !is_continuation {
+                self.store
+                    .rollback_provisional_task(caller, &message_id, &task_id);
+            }
+            return Err(A2aError::RateLimited {
+                message: "runtime reached maximum concurrent task executions".to_owned(),
+                retry_after_secs: Some(1),
+            });
+        };
+
         let mut progress_rx = prepared.progress_rx;
         let initial_snapshot = prepared.initial_snapshot;
 
@@ -152,23 +200,63 @@ impl TaskRuntime {
 
         let (done_tx, mut done_rx) = oneshot::channel::<Result<ExecutionOutcome, A2aError>>();
         tokio::spawn(async move {
-            let outcome = executor.execute(exec_ctx, sink).await;
-            if let Ok(ExecutionOutcome::DirectMessage(ref direct)) = outcome {
-                if !is_continuation {
-                    drop(store_for_task.finalize_direct_message(
-                        &caller_for_task,
-                        &message_id,
-                        &task_id_for_task,
-                        direct,
-                    ));
+            let _permit = exec_permit;
+            let exec_handle = tokio::spawn(async move { executor.execute(exec_ctx, sink).await });
+            let outcome = match exec_handle.await {
+                Ok(res) => res,
+                Err(_) => Err(A2aError::Internal {
+                    message: "executor panicked during task execution".to_owned(),
+                }),
+            };
+
+            match &outcome {
+                Ok(ExecutionOutcome::DirectMessage(direct)) => {
+                    if return_immediately {
+                        // Never delete a task whose task_id was already returned to the caller!
+                        if !store_for_task.task_has_emitted_update(&task_id_for_task) {
+                            drop(store_for_task.apply_status_update(
+                                &task_id_for_task,
+                                turn_seq,
+                                TaskState::Completed,
+                                Some(direct.clone()),
+                                None,
+                            ));
+                        }
+                    } else if !is_continuation {
+                        drop(store_for_task.finalize_direct_message(
+                            &caller_for_task,
+                            &message_id,
+                            request_fingerprint,
+                            &task_id_for_task,
+                            direct,
+                        ));
+                    }
                 }
-            } else if outcome.is_err() && !is_continuation {
-                store_for_task.rollback_provisional_task(
-                    &caller_for_task,
-                    &message_id,
-                    &task_id_for_task,
-                );
+                Ok(ExecutionOutcome::TaskUpdated) => {}
+                Err(err) => {
+                    if !is_continuation && !return_immediately {
+                        let rolled_back = store_for_task.rollback_provisional_task(
+                            &caller_for_task,
+                            &message_id,
+                            &task_id_for_task,
+                        );
+                        if !rolled_back {
+                            store_for_task.fail_task_if_non_terminal(
+                                &task_id_for_task,
+                                turn_seq,
+                                &err.public_message(),
+                            );
+                        }
+                    } else {
+                        store_for_task.fail_task_if_non_terminal(
+                            &task_id_for_task,
+                            turn_seq,
+                            &err.public_message(),
+                        );
+                    }
+                }
             }
+            store_for_task.finish_execution_turn(&task_id_for_task);
             drop(done_tx.send(outcome));
         });
 
@@ -181,7 +269,7 @@ impl TaskRuntime {
             loop {
                 let current = *progress_rx.borrow();
                 if current.turn_seq >= turn_seq
-                    && current.has_emitted_update
+                    && current.has_emitted_status_update
                     && (current.state.is_terminal() || current.state.is_interrupted())
                 {
                     let task = self
@@ -235,6 +323,39 @@ impl TaskRuntime {
             })?
     }
 
+    async fn wait_for_replayed_task(
+        &self,
+        task_id: &crate::model::TaskId,
+        history_length: Option<i32>,
+        progress_rx: &mut watch::Receiver<TurnProgress>,
+    ) -> Result<Task, A2aError> {
+        let timeout = self.store.limits().blocking_wait_timeout;
+        let wait_fut = async {
+            loop {
+                let current = *progress_rx.borrow();
+                if current.state.is_terminal()
+                    || current.state.is_interrupted()
+                    || !current.active_execution
+                {
+                    return self
+                        .store
+                        .snapshot_task_with_history(task_id, history_length);
+                }
+                if progress_rx.changed().await.is_err() {
+                    return self
+                        .store
+                        .snapshot_task_with_history(task_id, history_length);
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait_fut)
+            .await
+            .map_err(|_elapsed| A2aError::Internal {
+                message: "blocking SendMessage replay timed out waiting for task completion"
+                    .to_owned(),
+            })?
+    }
+
     /// Handle `SendStreamingMessage` (Section 3.1.2).
     pub fn send_streaming_message(
         &self,
@@ -242,7 +363,7 @@ impl TaskRuntime {
         request: SendMessageRequest,
     ) -> Result<TaskStream, A2aError> {
         self.require_streaming_capability()?;
-        self.validate_incoming_message(&request.message)?;
+        self.validate_incoming_message(&request.message, request.configuration.as_ref())?;
 
         let cfg = request.configuration.as_ref();
         if cfg
@@ -254,6 +375,9 @@ impl TaskRuntime {
 
         let history_length = cfg.and_then(|val| val.history_length);
         let initial_push = cfg.and_then(|val| val.task_push_notification_config.as_ref());
+        let idle_timeout = self.store.limits().stream_idle_timeout;
+        let request_fingerprint =
+            compute_request_fingerprint(&request.message, request.metadata.as_ref());
 
         let prepared = match self.store.prepare_turn(&PrepareTurnParams {
             caller,
@@ -263,17 +387,23 @@ impl TaskRuntime {
             metadata: request.metadata.as_ref(),
             history_length,
         })? {
-            TurnPreparation::IdempotentReplay(resp) => match *resp {
-                SendMessageResponse::Message(msg) => return Ok(TaskStream::single_message(msg)),
-                SendMessageResponse::Task(task) => {
-                    if task.status.state.is_terminal() {
-                        let (_tx, rx) = tokio::sync::broadcast::channel(1);
-                        return Ok(TaskStream::from_subscription(task, rx));
-                    }
-                    let (snapshot, rx) =
-                        self.store
-                            .subscribe_to_task(caller, request.tenant.as_ref(), &task.id)?;
-                    return Ok(TaskStream::from_subscription(snapshot, rx));
+            TurnPreparation::IdempotentReplay(replay) => match *replay {
+                IdempotentReplay::DirectMessage(msg) => {
+                    return Ok(TaskStream::single_message(*msg, idle_timeout));
+                }
+                IdempotentReplay::Task {
+                    task_id: _,
+                    snapshot,
+                    progress_rx: _,
+                    events_rx,
+                } => {
+                    // Snapshot already has `history_length` applied and `events_rx` was subscribed
+                    // atomically under the store lock (zero race with terminal state!).
+                    return Ok(TaskStream::from_subscription(
+                        *snapshot,
+                        events_rx,
+                        idle_timeout,
+                    ));
                 }
             },
             TurnPreparation::Prepared(turn) => *turn,
@@ -283,6 +413,19 @@ impl TaskRuntime {
         let turn_seq = prepared.turn_seq;
         let is_continuation = prepared.is_continuation;
         let message_id = request.message.message_id.clone();
+
+        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).try_acquire_owned() else {
+            self.store.finish_execution_turn(&task_id);
+            if !is_continuation {
+                self.store
+                    .rollback_provisional_task(caller, &message_id, &task_id);
+            }
+            return Err(A2aError::RateLimited {
+                message: "runtime reached maximum concurrent task executions".to_owned(),
+                retry_after_secs: Some(1),
+            });
+        };
+
         let initial_snapshot = prepared.initial_snapshot;
         let events_rx = prepared.events_rx;
 
@@ -305,20 +448,54 @@ impl TaskRuntime {
 
         if is_continuation {
             tokio::spawn(async move {
-                drop(executor.execute(exec_ctx, sink).await);
+                let _permit = exec_permit;
+                let exec_handle =
+                    tokio::spawn(async move { executor.execute(exec_ctx, sink).await });
+                let outcome = match exec_handle.await {
+                    Ok(res) => res,
+                    Err(_) => Err(A2aError::Internal {
+                        message: "executor panicked during continuation execution".to_owned(),
+                    }),
+                };
+                if let Err(err) = outcome {
+                    store_for_task.fail_task_if_non_terminal(
+                        &task_id_for_task,
+                        turn_seq,
+                        &err.public_message(),
+                    );
+                } else if let Ok(ExecutionOutcome::DirectMessage(_)) = outcome {
+                    store_for_task.fail_task_if_non_terminal(
+                        &task_id_for_task,
+                        turn_seq,
+                        "executor returned DirectMessage when continuing an existing task",
+                    );
+                }
+                store_for_task.finish_execution_turn(&task_id_for_task);
             });
-            return Ok(TaskStream::from_subscription(initial_snapshot, events_rx));
+            return Ok(TaskStream::from_subscription(
+                initial_snapshot,
+                events_rx,
+                idle_timeout,
+            ));
         }
 
         let (resolution_tx, resolution_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let outcome = executor.execute(exec_ctx, sink).await;
+            let _permit = exec_permit;
+            let exec_handle = tokio::spawn(async move { executor.execute(exec_ctx, sink).await });
+            let outcome = match exec_handle.await {
+                Ok(res) => res,
+                Err(_) => Err(A2aError::Internal {
+                    message: "executor panicked during streaming execution".to_owned(),
+                }),
+            };
             match outcome {
                 Ok(ExecutionOutcome::DirectMessage(msg)) => {
                     let removed = store_for_task
                         .finalize_direct_message(
                             &caller_for_task,
                             &message_id,
+                            request_fingerprint,
                             &task_id_for_task,
                             &msg,
                         )
@@ -348,20 +525,40 @@ impl TaskRuntime {
                     }
                 }
                 Err(err) => {
-                    store_for_task.rollback_provisional_task(
+                    let rolled_back = store_for_task.rollback_provisional_task(
                         &caller_for_task,
                         &message_id,
                         &task_id_for_task,
                     );
-                    drop(resolution_tx.send(InitialStreamResolution::Failed(err)));
+                    if rolled_back {
+                        drop(resolution_tx.send(InitialStreamResolution::Failed(err)));
+                    } else {
+                        // Task already emitted at least one event: transition to Failed so live
+                        // subscribers receive a terminal update instead of deadlocking in Working.
+                        store_for_task.fail_task_if_non_terminal(
+                            &task_id_for_task,
+                            turn_seq,
+                            &err.public_message(),
+                        );
+                        if let Ok(latest) = store_for_task
+                            .snapshot_task_with_history(&task_id_for_task, history_length)
+                        {
+                            drop(
+                                resolution_tx
+                                    .send(InitialStreamResolution::TaskFinished(Box::new(latest))),
+                            );
+                        }
+                    }
                 }
             }
+            store_for_task.finish_execution_turn(&task_id_for_task);
         });
 
         Ok(TaskStream::from_new_streaming_turn(
             initial_snapshot,
             resolution_rx,
             events_rx,
+            idle_timeout,
         ))
     }
 
@@ -383,7 +580,8 @@ impl TaskRuntime {
         self.store.list_tasks(caller, request)
     }
 
-    /// Handle `CancelTask` (Section 3.1.5), propagating cancellation to the active executor.
+    /// Handle `CancelTask` (Section 3.1.5), propagating cancellation to the active executor with a
+    /// bounded `on_cancel` timeout.
     pub async fn cancel_task(
         &self,
         caller: &CallerIdentity,
@@ -395,7 +593,12 @@ impl TaskRuntime {
             &request.id,
             request.metadata,
         )?;
-        self.executor.on_cancel(&request.id, caller).await?;
+        let timeout = self.store.limits().on_cancel_timeout;
+        tokio::time::timeout(timeout, self.executor.on_cancel(&request.id, caller))
+            .await
+            .map_err(|_elapsed| A2aError::Internal {
+                message: "executor on_cancel hook timed out".to_owned(),
+            })??;
         Ok(canceled_task)
     }
 
@@ -410,7 +613,11 @@ impl TaskRuntime {
         let (snapshot, receiver) =
             self.store
                 .subscribe_to_task(caller, request.tenant.as_ref(), &request.id)?;
-        Ok(TaskStream::from_subscription(snapshot, receiver))
+        Ok(TaskStream::from_subscription(
+            snapshot,
+            receiver,
+            self.store.limits().stream_idle_timeout,
+        ))
     }
 
     /// Handle `CreateTaskPushNotificationConfig` (Section 3.1.7).
@@ -454,12 +661,25 @@ impl TaskRuntime {
     }
 
     /// Handle `GetExtendedAgentCard` (Section 3.1.11 & Section 13.3).
+    ///
+    /// Enforces caller authentication and agent `securityRequirements` scopes directly inside the
+    /// runtime (defense-in-depth even when invoked without an outer HTTP/gRPC server wrapper).
     pub fn get_extended_agent_card(
         &self,
         caller: &CallerIdentity,
         request: &GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2aError> {
+        if !caller.is_authenticated() {
+            return Err(A2aError::Unauthenticated {
+                message: "GetExtendedAgentCard requires authenticated credentials".to_owned(),
+                challenge: None,
+            });
+        }
         caller.check_request_tenant(request.tenant.as_ref(), None)?;
+        caller.check_security_requirements(
+            &self.agent_card.security_schemes,
+            &self.agent_card.security_requirements,
+        )?;
         if self.agent_card.capabilities.extended_agent_card != Some(true) {
             return Err(A2aError::unsupported_operation(
                 "extended agent card capability is not supported by this agent",
@@ -488,11 +708,15 @@ impl TaskRuntime {
         }
     }
 
-    fn validate_incoming_message(&self, message: &Message) -> Result<(), A2aError> {
-        if message.role == Role::Unspecified {
+    fn validate_incoming_message(
+        &self,
+        message: &Message,
+        configuration: Option<&SendMessageConfiguration>,
+    ) -> Result<(), A2aError> {
+        if message.role != Role::User {
             return Err(A2aError::invalid_field(
                 "message.role",
-                "message role must be ROLE_USER or ROLE_AGENT",
+                "client message role must be ROLE_USER",
             ));
         }
         if message.parts.is_empty() {
@@ -501,11 +725,51 @@ impl TaskRuntime {
                 "At least one part is required",
             ));
         }
-        if !self.agent_card.default_input_modes.is_empty() {
+
+        // Gather union of default_input_modes and per-skill input_modes.
+        let mut supported_inputs: Vec<&str> = self
+            .agent_card
+            .default_input_modes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for skill in &self.agent_card.skills {
+            supported_inputs.extend(skill.input_modes.iter().map(String::as_str));
+        }
+        if !supported_inputs.is_empty() {
             for part in &message.parts {
                 if let Some(media_type) = &part.media_type {
-                    if !media_type_accepted(media_type, &self.agent_card.default_input_modes) {
+                    if !media_type_accepted(media_type, &supported_inputs) {
                         return Err(A2aError::content_type_not_supported(media_type));
+                    }
+                }
+            }
+        }
+
+        // Validate configuration.accepted_output_modes against union of default + per-skill output
+        // modes (if both sides declare output modes).
+        if let Some(cfg) = configuration {
+            if !cfg.accepted_output_modes.is_empty() {
+                let mut supported_outputs: Vec<&str> = self
+                    .agent_card
+                    .default_output_modes
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for skill in &self.agent_card.skills {
+                    supported_outputs.extend(skill.output_modes.iter().map(String::as_str));
+                }
+                if !supported_outputs.is_empty() {
+                    let any_compatible = cfg.accepted_output_modes.iter().any(|requested| {
+                        media_type_accepted(requested, &supported_outputs)
+                            || supported_outputs
+                                .iter()
+                                .any(|offered| media_type_accepted(offered, &[requested.as_str()]))
+                    });
+                    if !any_compatible {
+                        return Err(A2aError::content_type_not_supported(
+                            cfg.accepted_output_modes.join(", "),
+                        ));
                     }
                 }
             }
@@ -514,16 +778,13 @@ impl TaskRuntime {
     }
 }
 
-fn media_type_accepted(requested: &str, supported: &[String]) -> bool {
+fn media_type_accepted(requested: &str, supported: &[&str]) -> bool {
     let normalized = requested.split(';').next().map_or(requested, str::trim);
     let Some((req_type, req_subtype)) = normalized.split_once('/') else {
         return false;
     };
     for pattern in supported {
-        let pat_clean = pattern
-            .split(';')
-            .next()
-            .map_or(pattern.as_str(), str::trim);
+        let pat_clean = pattern.split(';').next().map_or(*pattern, str::trim);
         if pat_clean == "*/*" {
             return true;
         }

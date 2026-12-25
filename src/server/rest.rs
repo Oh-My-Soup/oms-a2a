@@ -10,9 +10,8 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 use crate::{
-    MEDIA_TYPE_A2A_JSON,
+    HEADER_A2A_EXTENSIONS, MEDIA_TYPE_A2A_JSON,
     auth::is_authenticated_caller,
-    compat::ProtocolVersion,
     error::{A2aError, FieldViolation},
     model::{
         CancelTaskRequest, ContextId, DeleteTaskPushNotificationConfigRequest,
@@ -21,11 +20,14 @@ use crate::{
         SendMessageRequest, SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TaskState,
         TenantId, Timestamp,
     },
-    net_policy::{negotiate_a2a_version_headers, parse_a2a_extensions_headers},
+    net_policy::{
+        activated_extensions_header, negotiate_a2a_version, parse_a2a_extensions_headers,
+    },
     runtime::CallerIdentity,
     server::{
         ServerState,
         sse::{ChannelBody, spawn_sse_response},
+        validate_server_push_url,
     },
 };
 
@@ -211,11 +213,7 @@ pub(crate) async fn handle_rest_request(
     body: Bytes,
     hsts_value: Option<&str>,
 ) -> Response<ChannelBody> {
-    if let Err(err) = negotiate_a2a_version_headers(
-        headers,
-        &state.config.supported_versions,
-        ProtocolVersion::V1_0,
-    ) {
+    if let Err(err) = negotiate_a2a_version(headers, query, &state.config.supported_versions) {
         return http_error_response(&err, hsts_value);
     }
 
@@ -229,12 +227,15 @@ pub(crate) async fn handle_rest_request(
     {
         return http_error_response(&err, hsts_value);
     }
+    let activated_ext =
+        activated_extensions_header(state.runtime.agent_card(), &requested_extensions);
+    let activated_ext_ref = activated_ext.as_deref();
 
     match route {
         RestRoute::SendMessage { tenant } => {
             match parse_and_validate_send_request(state, headers, &body, tenant).await {
                 Ok(req) => match state.runtime.send_message(caller, req).await {
-                    Ok(resp) => http_json_ok(&resp, hsts_value),
+                    Ok(resp) => http_json_ok(&resp, hsts_value, activated_ext_ref),
                     Err(err) => http_error_response(&err, hsts_value),
                 },
                 Err(err) => http_error_response(&err, hsts_value),
@@ -243,7 +244,7 @@ pub(crate) async fn handle_rest_request(
         RestRoute::SendStreamingMessage { tenant } => {
             match parse_and_validate_send_request(state, headers, &body, tenant).await {
                 Ok(req) => match state.runtime.send_streaming_message(caller, req) {
-                    Ok(stream) => build_rest_sse_stream(stream, hsts_value),
+                    Ok(stream) => build_rest_sse_stream(stream, hsts_value, activated_ext_ref),
                     Err(err) => http_error_response(&err, hsts_value),
                 },
                 Err(err) => http_error_response(&err, hsts_value),
@@ -255,7 +256,7 @@ pub(crate) async fn handle_rest_request(
                 Err(err) => return http_error_response(&err, hsts_value),
             };
             match state.runtime.get_task(caller, &req) {
-                Ok(task) => http_json_ok(&task, hsts_value),
+                Ok(task) => http_json_ok(&task, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -265,7 +266,7 @@ pub(crate) async fn handle_rest_request(
                 Err(err) => return http_error_response(&err, hsts_value),
             };
             match state.runtime.list_tasks(caller, &req) {
-                Ok(resp) => http_json_ok(&resp, hsts_value),
+                Ok(resp) => http_json_ok(&resp, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -275,7 +276,7 @@ pub(crate) async fn handle_rest_request(
                 Err(err) => return http_error_response(&err, hsts_value),
             };
             match state.runtime.cancel_task(caller, req).await {
-                Ok(task) => http_json_ok(&task, hsts_value),
+                Ok(task) => http_json_ok(&task, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -285,7 +286,7 @@ pub(crate) async fn handle_rest_request(
                 id: task_id,
             };
             match state.runtime.subscribe_to_task(caller, &req) {
-                Ok(stream) => build_rest_sse_stream(stream, hsts_value),
+                Ok(stream) => build_rest_sse_stream(stream, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -320,11 +321,11 @@ pub(crate) async fn handle_rest_request(
                 }
             }
             cfg.task_id = Some(task_id);
-            if let Err(err) = state.config.net_policy.validate_webhook_url(&cfg.url).await {
+            if let Err(err) = validate_server_push_url(state, &cfg.url).await {
                 return http_error_response(&err, hsts_value);
             }
             match state.runtime.create_push_notification_config(caller, cfg) {
-                Ok(created) => http_json_ok(&created, hsts_value),
+                Ok(created) => http_json_ok(&created, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -339,7 +340,7 @@ pub(crate) async fn handle_rest_request(
                 id: config_id,
             };
             match state.runtime.get_push_notification_config(caller, &req) {
-                Ok(cfg) => http_json_ok(&cfg, hsts_value),
+                Ok(cfg) => http_json_ok(&cfg, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -349,7 +350,7 @@ pub(crate) async fn handle_rest_request(
                 Err(err) => return http_error_response(&err, hsts_value),
             };
             match state.runtime.list_push_notification_configs(caller, &req) {
-                Ok(resp) => http_json_ok(&resp, hsts_value),
+                Ok(resp) => http_json_ok(&resp, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -364,7 +365,7 @@ pub(crate) async fn handle_rest_request(
                 id: config_id,
             };
             match state.runtime.delete_push_notification_config(caller, &req) {
-                Ok(()) => http_json_ok(&serde_json::json!({}), hsts_value),
+                Ok(()) => http_json_ok(&serde_json::json!({}), hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -378,7 +379,7 @@ pub(crate) async fn handle_rest_request(
             }
             let req = GetExtendedAgentCardRequest { tenant };
             match state.runtime.get_extended_agent_card(caller, &req) {
-                Ok(card) => http_json_ok(&card, hsts_value),
+                Ok(card) => http_json_ok(&card, hsts_value, activated_ext_ref),
                 Err(err) => http_error_response(&err, hsts_value),
             }
         }
@@ -401,11 +402,7 @@ async fn parse_and_validate_send_request(
         .as_ref()
         .and_then(|cfg| cfg.task_push_notification_config.as_ref())
     {
-        let _validated = state
-            .config
-            .net_policy
-            .validate_webhook_url(&push_cfg.url)
-            .await?;
+        validate_server_push_url(state, &push_cfg.url).await?;
     }
     Ok(req)
 }
@@ -569,6 +566,7 @@ fn parse_list_push_query(
 fn build_rest_sse_stream(
     stream: crate::runtime::TaskStream,
     hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
 ) -> Response<ChannelBody> {
     spawn_sse_response(
         stream,
@@ -583,16 +581,24 @@ fn build_rest_sse_stream(
             })
         },
         hsts_value,
+        activated_extensions,
     )
 }
 
-fn http_json_ok<T: serde::Serialize>(value: &T, hsts_value: Option<&str>) -> Response<ChannelBody> {
+fn http_json_ok<T: serde::Serialize>(
+    value: &T,
+    hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
+) -> Response<ChannelBody> {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, MEDIA_TYPE_A2A_JSON);
     if let Some(hsts) = hsts_value {
         builder = builder.header(header::STRICT_TRANSPORT_SECURITY, hsts);
+    }
+    if let Some(exts) = activated_extensions {
+        builder = builder.header(HEADER_A2A_EXTENSIONS, exts);
     }
     builder
         .body(ChannelBody::from_bytes(bytes))

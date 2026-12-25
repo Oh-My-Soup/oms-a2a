@@ -1,10 +1,13 @@
-//! Multi-tenant caller identity and fail-closed authorization scoping (A2A Section 13.1).
+//! Multi-tenant caller identity and fail-closed authorization scoping (A2A Section 13.1 & 13.3).
 
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use crate::{
     error::A2aError,
-    model::{TaskId, TenantId, ValidationError},
+    model::{SecurityRequirement, SecurityScheme, TaskId, TenantId, ValidationError},
 };
 
 /// Maximum UTF-8 byte length for a principal identifier.
@@ -100,17 +103,37 @@ impl CallerIdentity {
         &self.auth_scheme
     }
 
-    /// Enforce that this caller owns `(owner_tenant, owner_principal)`.
+    /// Canonical lowercase authentication scheme used for cross-scheme isolation keying.
+    pub fn normalized_auth_scheme(&self) -> String {
+        self.auth_scheme.trim().to_ascii_lowercase()
+    }
+
+    /// Returns `true` if this caller authenticated via a real scheme (not `"anonymous"`).
+    pub fn is_authenticated(&self) -> bool {
+        !self.auth_scheme.trim().eq_ignore_ascii_case("anonymous")
+    }
+
+    /// Enforce that this caller owns `(owner_tenant, owner_auth_scheme, owner_principal)`.
     ///
-    /// Per A2A Section 13.1, cross-tenant or cross-caller access always returns
-    /// [`A2aError::TaskNotFound`] without revealing whether the task exists.
+    /// - Anonymous callers never share ownership across requests (always rejected fail-closed).
+    /// - Cross-scheme callers with identical principal strings (e.g. `Bearer` `"alice"` vs
+    ///   `ApiKey` `"alice"`) are strictly isolated.
+    /// - Per A2A Section 13.1, any mismatch returns [`A2aError::TaskNotFound`] without revealing
+    ///   whether the task exists.
     pub fn authorize_task_owner(
         &self,
         task_id: &TaskId,
         owner_tenant: Option<&TenantId>,
+        owner_auth_scheme: &str,
         owner_principal: &str,
     ) -> Result<(), A2aError> {
-        if self.tenant.as_ref() == owner_tenant && self.principal == owner_principal {
+        if !self.is_authenticated() || owner_auth_scheme.eq_ignore_ascii_case("anonymous") {
+            return Err(A2aError::task_not_found(task_id.as_str()));
+        }
+        if self.tenant.as_ref() == owner_tenant
+            && self.normalized_auth_scheme() == owner_auth_scheme.trim().to_ascii_lowercase()
+            && self.principal == owner_principal
+        {
             Ok(())
         } else {
             Err(A2aError::task_not_found(task_id.as_str()))
@@ -140,6 +163,69 @@ impl CallerIdentity {
             }
         }
         Ok(())
+    }
+
+    /// Verify that this caller satisfies at least one [`SecurityRequirement`] alternative
+    /// (OR-of-ANDs semantics per `OpenAPI` / A2A Section 4.5 & 13.3).
+    ///
+    /// Returns `Ok(())` immediately if `requirements` is empty.
+    pub fn check_security_requirements(
+        &self,
+        security_schemes: &BTreeMap<String, SecurityScheme>,
+        requirements: &[SecurityRequirement],
+    ) -> Result<(), A2aError> {
+        if requirements.is_empty() {
+            return Ok(());
+        }
+        let mut first_missing_scope: Option<String> = None;
+        for req in requirements {
+            if req.schemes.is_empty() {
+                return Ok(());
+            }
+            let mut all_satisfied = true;
+            for (scheme_name, required_scopes) in &req.schemes {
+                if let Some(declared_scheme) = security_schemes.get(scheme_name) {
+                    if !self.matches_declared_scheme(declared_scheme) {
+                        all_satisfied = false;
+                        break;
+                    }
+                }
+                for scope in &required_scopes.list {
+                    if !self.has_scope(scope) && !self.has_scope("*") && !self.has_scope("a2a:*") {
+                        if first_missing_scope.is_none() {
+                            first_missing_scope = Some(scope.clone());
+                        }
+                        all_satisfied = false;
+                        break;
+                    }
+                }
+                if !all_satisfied {
+                    break;
+                }
+            }
+            if all_satisfied {
+                return Ok(());
+            }
+        }
+        Err(A2aError::PermissionDenied {
+            message: "caller does not satisfy agent security requirements or required scopes"
+                .to_owned(),
+            required_scope: first_missing_scope,
+        })
+    }
+
+    fn matches_declared_scheme(&self, declared: &SecurityScheme) -> bool {
+        let actual = self.normalized_auth_scheme();
+        match declared {
+            SecurityScheme::ApiKey(_) => actual == "apikey" || actual == "api_key",
+            SecurityScheme::HttpAuth(http_auth) => {
+                actual == http_auth.scheme.trim().to_ascii_lowercase()
+            }
+            SecurityScheme::OAuth2(_) | SecurityScheme::OpenIdConnect(_) => {
+                actual == "bearer" || actual == "oauth2" || actual == "oidc"
+            }
+            SecurityScheme::MutualTls(_) => actual == "mtls" || actual == "mutualtls",
+        }
     }
 }
 

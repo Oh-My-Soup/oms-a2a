@@ -12,7 +12,7 @@ use http::{Response, StatusCode, header};
 use http_body::{Body, Frame};
 use tokio::sync::mpsc;
 
-use crate::{error::A2aError, model::StreamResponse, runtime::TaskStream};
+use crate::{HEADER_A2A_EXTENSIONS, error::A2aError, model::StreamResponse, runtime::TaskStream};
 
 /// Bounded channel capacity for in-flight SSE / gRPC streaming frames per client stream.
 pub const STREAM_BODY_CHANNEL_CAPACITY: usize = 32;
@@ -89,6 +89,7 @@ pub(crate) fn spawn_sse_response<F, E>(
     format_event: F,
     format_error: E,
     hsts_value: Option<&str>,
+    activated_extensions: Option<&str>,
 ) -> Response<ChannelBody>
 where
     F: Fn(StreamResponse) -> Result<String, A2aError> + Send + 'static,
@@ -126,6 +127,9 @@ where
         .header(header::CACHE_CONTROL, "no-cache");
     if let Some(hsts) = hsts_value {
         builder = builder.header(header::STRICT_TRANSPORT_SECURITY, hsts);
+    }
+    if let Some(exts) = activated_extensions {
+        builder = builder.header(HEADER_A2A_EXTENSIONS, exts);
     }
     builder
         .body(ChannelBody::from_receiver(rx))
