@@ -671,6 +671,7 @@ fn oms_module_manifest_validates_against_oms_contracts() {
     assert_eq!(manifest.module_id.as_str(), "oms/a2a");
     assert_eq!(manifest.transport, ModuleTransport::StaticRust);
     assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
-    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces.len(), 2);
     assert_eq!(manifest.interfaces[0].slot, ContractSlot::Frontend);
+    assert_eq!(manifest.interfaces[1].slot, ContractSlot::Tool);
 }
