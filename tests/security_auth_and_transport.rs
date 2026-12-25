@@ -7,7 +7,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -1096,4 +1096,266 @@ async fn cli_rejects_oversized_text_file_and_auth_transport_security_guards_hold
 
     target_task.abort();
     redir_task.abort();
+}
+
+#[tokio::test]
+async fn jwt_remote_jwks_refreshes_expired_ttl_within_cooldown_and_failed_refresh_never_extends_ttl()
+ {
+    let signer = PrivateSigningKey::from_ed25519_seed("short-ttl-k1", [61_u8; 32]).unwrap();
+    let unknown_signer = PrivateSigningKey::from_ed25519_seed("unknown-k2", [62_u8; 32]).unwrap();
+    let jwks = Jwks {
+        keys: vec![signer.to_public_jwk().unwrap()],
+    };
+    let jwks_bytes = Bytes::from(serde_json::to_vec(&jwks).unwrap());
+
+    // Part A: `cache_ttl` (50ms) < default `refresh_cooldown` (30s) MUST NOT falsely reject valid
+    // cached JWTs after `cache_ttl` elapses, while still suppressing unknown-`kid` refresh storms.
+    let fetch_count_a = Arc::new(AtomicUsize::new(0));
+    let fc_a = Arc::clone(&fetch_count_a);
+    let body_a = jwks_bytes.clone();
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let task_a = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_a.accept().await {
+            let body = body_a.clone();
+            let counter = Arc::clone(&fc_a);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let resp_body = body.clone();
+                    let req_counter = Arc::clone(&counter);
+                    async move {
+                        req_counter.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(resp_body))
+                                .unwrap(),
+                        )
+                    }
+                });
+                drop(
+                    AutoConnBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let http_a = PinnedHttpClient::new(
+        NetPolicy::insecure_loopback_for_tests(),
+        &TlsClientConfig::default(),
+    )
+    .unwrap();
+    // Default `refresh_cooldown` is 30s >> `cache_ttl` of 50ms.
+    let auth_a = JwtAuthenticator::from_remote_jwks(
+        RemoteJwksSource {
+            jwks_url: format!("http://{addr_a}/.well-known/jwks.json"),
+            http_client: http_a,
+            cache_ttl: Duration::from_millis(50),
+        },
+        JwtValidationConfig {
+            clock_skew_secs: 0,
+            ..JwtValidationConfig::default()
+        },
+    );
+
+    let peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let now = Timestamp::now_utc().seconds();
+    let valid_jwt = sign_compact_jwt(&signer, &json!({"sub": "alice", "exp": now + 300})).unwrap();
+    let unknown_jwt =
+        sign_compact_jwt(&unknown_signer, &json!({"sub": "eve", "exp": now + 300})).unwrap();
+
+    let mut valid_hdrs = HeaderMap::new();
+    valid_hdrs.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", valid_jwt.expose_secret())).unwrap(),
+    );
+    let mut unknown_hdrs = HeaderMap::new();
+    unknown_hdrs.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", unknown_jwt.expose_secret())).unwrap(),
+    );
+
+    assert_eq!(
+        auth_a
+            .authenticate(&AuthContext {
+                headers: &valid_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .unwrap()
+            .principal(),
+        "alice"
+    );
+    assert_eq!(fetch_count_a.load(Ordering::SeqCst), 1);
+
+    // Wait past `cache_ttl` (50ms) while still well inside default 30s `refresh_cooldown`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        auth_a
+            .authenticate(&AuthContext {
+                headers: &valid_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .unwrap()
+            .principal(),
+        "alice",
+        "known active key must refresh cleanly after cache_ttl even when cache_ttl < refresh_cooldown"
+    );
+    assert_eq!(fetch_count_a.load(Ordering::SeqCst), 2);
+
+    // Unknown `kid` MUST still be suppressed by `refresh_cooldown` even after `cache_ttl` elapses!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        auth_a
+            .authenticate(&AuthContext {
+                headers: &unknown_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fetch_count_a.load(Ordering::SeqCst),
+        2,
+        "unknown kid must not trigger outbound JWKS fetch within refresh_cooldown"
+    );
+
+    // Part B: Failed JWKS refresh MUST NOT overwrite `store_fetched_at` and extend stale key TTL.
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let fm_srv = Arc::clone(&fail_mode);
+    let fetch_count_b = Arc::new(AtomicUsize::new(0));
+    let fc_b = Arc::clone(&fetch_count_b);
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let task_b = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_b.accept().await {
+            let body = jwks_bytes.clone();
+            let flag = Arc::clone(&fm_srv);
+            let counter = Arc::clone(&fc_b);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let resp_body = body.clone();
+                    let fail_flag = Arc::clone(&flag);
+                    let req_counter = Arc::clone(&counter);
+                    async move {
+                        req_counter.fetch_add(1, Ordering::SeqCst);
+                        if fail_flag.load(Ordering::SeqCst) {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(Bytes::from_static(b"upstream error")))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(resp_body))
+                                    .unwrap(),
+                            )
+                        }
+                    }
+                });
+                drop(
+                    AutoConnBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let http_b = PinnedHttpClient::new(
+        NetPolicy::insecure_loopback_for_tests(),
+        &TlsClientConfig::default(),
+    )
+    .unwrap();
+    let auth_b = JwtAuthenticator::from_remote_jwks(
+        RemoteJwksSource {
+            jwks_url: format!("http://{addr_b}/.well-known/jwks.json"),
+            http_client: http_b,
+            cache_ttl: Duration::from_millis(250),
+        },
+        JwtValidationConfig {
+            clock_skew_secs: 0,
+            ..JwtValidationConfig::default()
+        },
+    )
+    .with_refresh_cooldown(Duration::from_millis(100));
+
+    // Initial fetch succeeds at t=0.
+    assert!(
+        auth_b
+            .authenticate(&AuthContext {
+                headers: &valid_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .is_ok()
+    );
+    assert_eq!(fetch_count_b.load(Ordering::SeqCst), 1);
+
+    // Flip upstream JWKS to 503 and trigger a failing refresh at t≈115ms (> 100ms cooldown, < 250ms TTL).
+    fail_mode.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(115)).await;
+    assert!(
+        auth_b
+            .authenticate(&AuthContext {
+                headers: &unknown_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fetch_count_b.load(Ordering::SeqCst), 2);
+
+    // Original cache is still within 250ms TTL right after the failed refresh -> valid JWT passes.
+    assert!(
+        auth_b
+            .authenticate(&AuthContext {
+                headers: &valid_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .is_ok()
+    );
+
+    // Sleep another 165ms (total ≈280ms > original 250ms TTL, though < 115ms + 250ms = 365ms).
+    // Because the failed refresh at 115ms did NOT extend `store_fetched_at`, valid JWT MUST now
+    // fail since the original TTL expired and upstream is still 503.
+    tokio::time::sleep(Duration::from_millis(165)).await;
+    assert!(
+        auth_b
+            .authenticate(&AuthContext {
+                headers: &valid_hdrs,
+                query: None,
+                client_cert: None,
+                remote_addr: peer,
+            })
+            .await
+            .is_err(),
+        "failed JWKS refresh must never extend stale key cache_ttl"
+    );
+
+    task_a.abort();
+    task_b.abort();
 }

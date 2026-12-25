@@ -6,16 +6,19 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderMap, Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body::{Body as HttpBody, Frame};
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
@@ -25,7 +28,7 @@ use hyper_util::{
 use oms_a2a::{
     auth::{
         AnonymousAuthenticator, AuthContext, BearerTokenAuthenticator, ClientAuthMode,
-        InboundAuthenticator, TlsServerConfig,
+        InboundAuthenticator, TlsClientConfig, TlsServerConfig,
     },
     client::{A2aClient, A2aClientConfig, ProtocolBinding, SelectedInterface},
     compat::ProtocolVersion,
@@ -34,19 +37,22 @@ use oms_a2a::{
         AgentCapabilities, AgentCard, AgentInterface, AgentSkill, Artifact, ArtifactId,
         AuthenticationInfo, CancelTaskRequest, GetExtendedAgentCardRequest,
         GetTaskPushNotificationConfigRequest, GetTaskRequest, HttpAuthSecurityScheme,
-        ListTasksRequest, Message, MessageId, PROTOCOL_BINDING_GRPC, PROTOCOL_BINDING_HTTP_JSON,
-        PROTOCOL_BINDING_JSONRPC, Part, Role, SecretString, SecurityRequirement, SecurityScheme,
-        SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse,
-        StringList, TaskId, TaskPushNotificationConfig, TaskState, TenantId,
+        ListTaskPushNotificationConfigsRequest, ListTasksRequest, Message, MessageId,
+        PROTOCOL_BINDING_GRPC, PROTOCOL_BINDING_HTTP_JSON, PROTOCOL_BINDING_JSONRPC, Part, Role,
+        SecretString, SecurityRequirement, SecurityScheme, SendMessageConfiguration,
+        SendMessageRequest, SendMessageResponse, StreamResponse, StringList,
+        SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TaskState, TenantId,
     },
-    net_policy::NetPolicy,
-    push::{PushEventHandler, PushReceiverConfig, PushWebhookReceiver},
+    net_policy::{NetPolicy, RedirectMode, UrlPurpose},
+    push::{
+        HEADER_A2A_NOTIFICATION_TOKEN, PushEventHandler, PushReceiverConfig, PushWebhookReceiver,
+    },
     runtime::{
         A2aExecutor, CallerIdentity, ExecutionContext, ExecutionOutcome, RuntimeLimits,
         TaskEventSink, TaskRuntime,
     },
     server::{A2aServer, A2aServerConfig},
-    transport::encode_grpc_frame,
+    transport::{PinnedHttpClient, TransportRequest, encode_grpc_frame},
 };
 use rcgen::{CertificateParams, Issuer, KeyPair};
 use tokio::{
@@ -787,7 +793,7 @@ async fn runtime_state_machine_idempotency_streaming_errors_panics_and_validatio
     let cont_pushes = runtime
         .list_push_notification_configs(
             &caller_a,
-            &oms_a2a::model::ListTaskPushNotificationConfigsRequest {
+            &ListTaskPushNotificationConfigsRequest {
                 tenant: Some(tenant_a.clone()),
                 task_id: interrupted.id,
                 page_size: None,
@@ -1676,7 +1682,7 @@ async fn server_tls_and_body_timeouts_push_receiver_bounds_and_grpc_status_check
     let mut bad_stream = grpc_client
         .subscribe_to_task(
             &grpc_iface,
-            oms_a2a::model::SubscribeToTaskRequest {
+            SubscribeToTaskRequest {
                 tenant: None,
                 id: TaskId::new("t1").unwrap(),
             },
@@ -1690,4 +1696,476 @@ async fn server_tls_and_body_timeouts_push_receiver_bounds_and_grpc_status_check
     );
 
     mock_grpc_task.abort();
+}
+
+#[tokio::test]
+async fn continuation_429_permit_saturation_leaves_state_and_idempotency_clean_for_retry() {
+    let executor = Arc::new(FlexibleExecutor::new());
+    let gate = Arc::clone(&executor.gate);
+    let active_count = Arc::clone(&executor.active_count);
+    let runtime = Arc::new(
+        TaskRuntime::new(
+            build_card(true, false),
+            None,
+            executor,
+            RuntimeLimits {
+                max_concurrent_executions: 1,
+                ..RuntimeLimits::default()
+            },
+        )
+        .with_net_policy(NetPolicy::insecure_loopback_for_tests()),
+    );
+
+    let caller = CallerIdentity::new("retry-owner", None, ["tasks:*"], "Bearer").unwrap();
+
+    // 1. Create two tasks that pause in `InputRequired`: one for unary retry, one for streaming.
+    let initial_msg_1 = Message::user_text("need-input");
+    let SendMessageResponse::Task(task_unary) = runtime
+        .send_message(
+            &caller,
+            SendMessageRequest {
+                tenant: None,
+                message: initial_msg_1.clone(),
+                configuration: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Task");
+    };
+    assert_eq!(task_unary.status.state, TaskState::InputRequired);
+    let initial_history_len = task_unary.history.as_ref().map_or(0, Vec::len);
+
+    let SendMessageResponse::Task(task_stream) = runtime
+        .send_message(
+            &caller,
+            SendMessageRequest {
+                tenant: None,
+                message: Message::user_text("need-input"),
+                configuration: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Task");
+    };
+    assert_eq!(task_stream.status.state, TaskState::InputRequired);
+
+    // 2. Occupy the sole execution permit with a gated task.
+    let SendMessageResponse::Task(blocker) = runtime
+        .send_message(
+            &caller,
+            SendMessageRequest {
+                tenant: None,
+                message: Message::user_text("wait-gate"),
+                configuration: Some(SendMessageConfiguration {
+                    accepted_output_modes: Vec::new(),
+                    task_push_notification_config: None,
+                    history_length: None,
+                    return_immediately: true,
+                }),
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Task");
+    };
+    while active_count.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Already-committed idempotent replay MUST still succeed while permit is saturated!
+    let replay = runtime
+        .send_message(
+            &caller,
+            SendMessageRequest {
+                tenant: None,
+                message: initial_msg_1,
+                configuration: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    let SendMessageResponse::Task(replayed_task) = replay else {
+        panic!("expected Task replay");
+    };
+    assert_eq!(replayed_task.id, task_unary.id);
+
+    // 3. Submit unary and streaming continuations with inline push configs while saturated ->
+    //    both MUST fail with 429 RateLimited WITHOUT poisoning idempotency, history, or push cfg!
+    let mut unary_cont = Message::user_text("continue-artifact-first");
+    unary_cont.message_id = MessageId::new("cont-retry-unary").unwrap();
+    unary_cont.task_id = Some(task_unary.id.clone());
+    unary_cont.context_id = task_unary.context_id.clone();
+    let unary_cont_req = SendMessageRequest {
+        tenant: None,
+        message: unary_cont,
+        configuration: Some(SendMessageConfiguration {
+            accepted_output_modes: Vec::new(),
+            task_push_notification_config: Some(TaskPushNotificationConfig {
+                tenant: None,
+                id: None,
+                task_id: None,
+                url: "http://127.0.0.1:9999/retry-unary-hook".to_owned(),
+                token: None,
+                authentication: None,
+            }),
+            history_length: None,
+            return_immediately: false,
+        }),
+        metadata: None,
+    };
+    assert!(matches!(
+        runtime.send_message(&caller, unary_cont_req.clone()).await,
+        Err(A2aError::RateLimited { .. })
+    ));
+
+    let mut stream_cont = Message::user_text("continue-artifact-first");
+    stream_cont.message_id = MessageId::new("cont-retry-stream").unwrap();
+    stream_cont.task_id = Some(task_stream.id.clone());
+    stream_cont.context_id = task_stream.context_id.clone();
+    let stream_cont_req = SendMessageRequest {
+        tenant: None,
+        message: stream_cont,
+        configuration: Some(SendMessageConfiguration {
+            accepted_output_modes: Vec::new(),
+            task_push_notification_config: Some(TaskPushNotificationConfig {
+                tenant: None,
+                id: None,
+                task_id: None,
+                url: "http://127.0.0.1:9999/retry-stream-hook".to_owned(),
+                token: None,
+                authentication: None,
+            }),
+            history_length: None,
+            return_immediately: false,
+        }),
+        metadata: None,
+    };
+    assert!(matches!(
+        runtime.send_streaming_message(&caller, stream_cont_req.clone()),
+        Err(A2aError::RateLimited { .. })
+    ));
+
+    // Verify neither task had history mutated or inline push configs persisted.
+    let inspect_unary = runtime
+        .get_task(
+            &caller,
+            &GetTaskRequest {
+                tenant: None,
+                id: task_unary.id.clone(),
+                history_length: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(inspect_unary.status.state, TaskState::InputRequired);
+    assert_eq!(
+        inspect_unary.history.as_ref().map_or(0, Vec::len),
+        initial_history_len,
+        "429 saturation must not append continuation user message to history"
+    );
+    let unary_pushes = runtime
+        .list_push_notification_configs(
+            &caller,
+            &ListTaskPushNotificationConfigsRequest {
+                tenant: None,
+                task_id: task_unary.id.clone(),
+                page_size: None,
+                page_token: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        unary_pushes.configs.is_empty(),
+        "429 saturation must not persist inline push config"
+    );
+
+    // 4. Release the blocking task and wait until the sole permit is free.
+    gate.notify_waiters();
+    for _ in 0..100 {
+        let state = runtime
+            .get_task(
+                &caller,
+                &GetTaskRequest {
+                    tenant: None,
+                    id: blocker.id.clone(),
+                    history_length: None,
+                },
+            )
+            .unwrap()
+            .status
+            .state;
+        if state == TaskState::Completed && active_count.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 5. Retry the EXACT SAME unary continuation with the EXACT SAME `messageId`: MUST execute
+    //    and complete (NOT replay stale `InputRequired`), and register the inline push config!
+    let SendMessageResponse::Task(retried_unary) =
+        runtime.send_message(&caller, unary_cont_req).await.unwrap()
+    else {
+        panic!("expected Task");
+    };
+    assert_eq!(
+        retried_unary.status.state,
+        TaskState::Completed,
+        "retried unary continuation with same messageId must invoke executor, not replay stale InputRequired"
+    );
+    let unary_pushes_after = runtime
+        .list_push_notification_configs(
+            &caller,
+            &ListTaskPushNotificationConfigsRequest {
+                tenant: None,
+                task_id: task_unary.id,
+                page_size: None,
+                page_token: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(unary_pushes_after.configs.len(), 1);
+
+    // 6. Retry the EXACT SAME streaming continuation with the EXACT SAME `messageId`: MUST stream
+    //    to `Completed` and register the inline push config!
+    let mut retried_stream = runtime
+        .send_streaming_message(&caller, stream_cont_req)
+        .unwrap();
+    let mut saw_completed = false;
+    while let Some(ev) = retried_stream.next_event().await.unwrap() {
+        if let StreamResponse::StatusUpdate(st) = ev {
+            if st.status.state == TaskState::Completed {
+                saw_completed = true;
+            }
+        }
+    }
+    assert!(
+        saw_completed,
+        "retried streaming continuation with same messageId must execute to Completed"
+    );
+    let stream_pushes_after = runtime
+        .list_push_notification_configs(
+            &caller,
+            &ListTaskPushNotificationConfigsRequest {
+                tenant: None,
+                task_id: task_stream.id,
+                page_size: None,
+                page_token: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(stream_pushes_after.configs.len(), 1);
+}
+
+struct TruncatedFrameWithTrailersBody {
+    step: u8,
+}
+
+impl HttpBody for TruncatedFrameWithTrailersBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.step {
+            0 => {
+                self.step = 1;
+                // 5-byte gRPC frame header declares 10 payload bytes, followed by only 3 bytes.
+                let partial = Bytes::from_static(&[0, 0, 0, 0, 10, 0x0A, 0x0B, 0x0C]);
+                Poll::Ready(Some(Ok(Frame::data(partial))))
+            }
+            1 => {
+                self.step = 2;
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+            }
+            _ => Poll::Ready(None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn grpc_stream_rejects_truncated_frame_followed_by_ok_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async {
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/grpc")
+                        .body(TruncatedFrameWithTrailersBody { step: 0 })
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let mut h2_builder = AutoConnBuilder::new(TokioExecutor::new());
+                h2_builder.http2();
+                drop(h2_builder.serve_connection(io, svc).await);
+            });
+        }
+    });
+
+    let grpc_client = A2aClient::new(A2aClientConfig {
+        net_policy: NetPolicy::insecure_loopback_for_tests(),
+        request_timeout: Duration::from_secs(2),
+        ..A2aClientConfig::default()
+    })
+    .unwrap();
+    let grpc_iface = SelectedInterface {
+        url: format!("http://{addr}"),
+        binding: ProtocolBinding::Grpc,
+        tenant: None,
+        protocol_version: ProtocolVersion::V1_0,
+    };
+
+    let mut stream = grpc_client
+        .subscribe_to_task(
+            &grpc_iface,
+            SubscribeToTaskRequest {
+                tenant: None,
+                id: TaskId::new("truncated-task").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let err = stream.next_event().await.unwrap_err();
+    assert!(
+        matches!(err, A2aError::Codec { .. }) && err.public_message().contains("truncated"),
+        "truncated gRPC frame before grpc-status: 0 trailers must fail with Codec error, got {err:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn push_webhook_receiver_rejects_duplicate_auth_and_token_headers() {
+    let receiver = Arc::new(PushWebhookReceiver::new(
+        PushReceiverConfig {
+            expected_token: Some(SecretString::new("wh-tok-secret")),
+            expected_auth: Some(AuthenticationInfo {
+                scheme: "Bearer".to_owned(),
+                credentials: Some(SecretString::new("wh-auth-secret")),
+            }),
+            require_task_allowlist: false,
+            ..PushReceiverConfig::default()
+        },
+        Arc::new(NoopPushHandler),
+    ));
+    let bound = receiver
+        .bind_and_spawn(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/hook", bound.local_addr());
+
+    let http = PinnedHttpClient::new(
+        NetPolicy::insecure_loopback_for_tests(),
+        &TlsClientConfig::default(),
+    )
+    .unwrap();
+
+    let payload = serde_json::to_vec(&StreamResponse::StatusUpdate(
+        oms_a2a::model::TaskStatusUpdateEvent {
+            task_id: TaskId::new("wh-dup-task").unwrap(),
+            context_id: oms_a2a::model::ContextId::new("wh-ctx").unwrap(),
+            status: oms_a2a::model::TaskStatus::now(TaskState::Working, None),
+            metadata: None,
+        },
+    ))
+    .unwrap();
+
+    // 1. Single valid `X-A2A-Notification-Token` + single valid `Authorization` -> 200 OK.
+    let mut good_hdrs = HeaderMap::new();
+    good_hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    good_hdrs.insert(
+        HEADER_A2A_NOTIFICATION_TOKEN,
+        HeaderValue::from_static("wh-tok-secret"),
+    );
+    good_hdrs.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer wh-auth-secret"),
+    );
+    let ok_resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &url,
+            purpose: UrlPurpose::PushWebhook,
+            headers: good_hdrs.clone(),
+            body: Bytes::from(payload.clone()),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status, StatusCode::OK);
+
+    // 2. Duplicate `X-A2A-Notification-Token` (even when first matches) -> 401 Unauthorized.
+    let mut dup_tok_hdrs = good_hdrs.clone();
+    dup_tok_hdrs.append(
+        HEADER_A2A_NOTIFICATION_TOKEN,
+        HeaderValue::from_static("evil-second-token"),
+    );
+    let dup_tok_resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &url,
+            purpose: UrlPurpose::PushWebhook,
+            headers: dup_tok_hdrs,
+            body: Bytes::from(payload.clone()),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_tok_resp.status,
+        StatusCode::UNAUTHORIZED,
+        "duplicate X-A2A-Notification-Token must be rejected with 401"
+    );
+
+    // 3. Duplicate `Authorization` (even when first matches) -> 401 Unauthorized.
+    let mut dup_auth_hdrs = good_hdrs;
+    dup_auth_hdrs.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer evil-second-auth"),
+    );
+    let dup_auth_resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &url,
+            purpose: UrlPurpose::PushWebhook,
+            headers: dup_auth_hdrs,
+            body: Bytes::from(payload),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_auth_resp.status,
+        StatusCode::UNAUTHORIZED,
+        "duplicate Authorization header must be rejected with 401"
+    );
+
+    bound.shutdown();
 }

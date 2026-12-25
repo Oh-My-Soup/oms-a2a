@@ -14,7 +14,7 @@ use hyper_util::{
     server::conn::auto::Builder as AutoConnBuilder,
 };
 use oms_a2a::{
-    auth::BearerTokenAuthenticator,
+    auth::{BearerTokenAuthenticator, OAuth2ClientCredentialsProvider, OutboundAuth},
     client::{
         A2aClient, A2aClientConfig,
         discovery::{CardVerificationConfig, CardVerificationMode},
@@ -40,9 +40,13 @@ use oms_a2a::{
     },
     tool::{A2A_TOOL_NAME, A2aClientTool},
 };
-use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_contracts::{
+    BranchId, CapabilitySpec, ContentBlock, LogicalCallId, NetworkProtocol,
+    RedirectPolicy as ContractRedirectPolicy, SessionId, ToolInvocation, TurnId,
+};
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, Tool, ToolExecutionContext,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
 };
 use p256::ecdsa::Signature as P256Signature;
 use rsa::{BigUint, RsaPublicKey, traits::PublicKeyParts as _};
@@ -347,7 +351,7 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
 
     let tool_cfg = A2aClientConfig {
         net_policy: NetPolicy::insecure_loopback_for_tests(),
-        auth: oms_a2a::auth::OutboundAuth::HttpBearer { token },
+        auth: OutboundAuth::HttpBearer { token },
         ..A2aClientConfig::default()
     };
     let tool = Arc::new(
@@ -409,7 +413,8 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
         "expected origin confinement error, got: {err_str}"
     );
 
-    // 5. Large response MUST bound BOTH `content_blocks` AND `details_json` to `max_output_bytes`.
+    // 5. Large response MUST bound BOTH `content_blocks` AND `details_json` strictly to
+    //    `max_output_bytes` (never exceeding `max_output_bytes` by the truncation suffix length).
     let big_out = run_tool(json!({
         "operation": "send",
         "url": base,
@@ -422,12 +427,21 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
         serde_json::to_vec(&big_out.details_json).unwrap().len() <= 1_024,
         "details_json must remain strictly bounded to max_output_bytes"
     );
+    let Some(ContentBlock::Text { text: bounded_text }) = big_out.content_blocks.first() else {
+        panic!("expected text ContentBlock");
+    };
+    assert!(
+        bounded_text.len() <= 1_024,
+        "truncated content_blocks text ({} bytes) must never exceed max_output_bytes (1024)",
+        bounded_text.len()
+    );
+    assert!(bounded_text.ends_with("\n...<truncated>"));
 
     // 6. Push config creation MUST redact echoed `token` and `authentication.credentials` in BOTH
     //    `content_blocks` AND `details_json`!
     let direct_client = A2aClient::new(A2aClientConfig {
         net_policy: NetPolicy::insecure_loopback_for_tests(),
-        auth: oms_a2a::auth::OutboundAuth::HttpBearer {
+        auth: OutboundAuth::HttpBearer {
             token: SecretString::new("tool-sec-token"),
         },
         ..A2aClientConfig::default()
@@ -827,4 +841,103 @@ fn rfc8785_jcs_uses_es6_ties_to_even_and_section_8_4_1_matches_typed_vs_raw_json
     )
     .unwrap();
     assert_eq!(report.verified.len(), 1);
+}
+
+#[test]
+fn a2a_client_tool_declares_cross_origin_oauth2_token_url_capability() {
+    let provider = Arc::new(OAuth2ClientCredentialsProvider::new(
+        "https://idp.example.com/oauth2/token",
+        "oms-client",
+        SecretString::new("oauth-secret"),
+        vec!["a2a:tasks".to_owned()],
+    ));
+    let tool = A2aClientTool::new(A2aClientConfig {
+        auth: OutboundAuth::OAuth2ClientCredentials(provider),
+        ..A2aClientConfig::default()
+    })
+    .unwrap();
+
+    // 1. Authenticated operations (`send`, `get_extended_card`) MUST declare NetworkConnect for
+    //    BOTH the target A2A origin and the cross-origin OAuth2 `token_url` origin (`DenyAll`).
+    let send_caps = tool
+        .invocation_capabilities(&json!({
+            "operation": "send",
+            "url": "https://agent.example.com/rpc",
+            "text": "hello"
+        }))
+        .unwrap();
+    assert_eq!(send_caps.len(), 2);
+    assert!(send_caps.contains(&CapabilitySpec::NetworkConnect {
+        origin: "https://agent.example.com:443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: ContractRedirectPolicy::DenyAll,
+    }));
+    assert!(send_caps.contains(&CapabilitySpec::NetworkConnect {
+        origin: "https://idp.example.com:443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: ContractRedirectPolicy::DenyAll,
+    }));
+
+    let ext_card_caps = tool
+        .invocation_capabilities(&json!({
+            "operation": "get_extended_card",
+            "url": "https://agent.example.com"
+        }))
+        .unwrap();
+    assert_eq!(ext_card_caps.len(), 2);
+    assert!(ext_card_caps.contains(&CapabilitySpec::NetworkConnect {
+        origin: "https://idp.example.com:443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: ContractRedirectPolicy::DenyAll,
+    }));
+
+    // 2. Unauthenticated card discovery (`discover`, `verify_card`) does NOT contact `token_url`
+    //    and MUST NOT declare a spurious cross-origin token endpoint capability.
+    for unauth_op in ["discover", "verify_card"] {
+        let caps = tool
+            .invocation_capabilities(&json!({
+                "operation": unauth_op,
+                "url": "https://agent.example.com"
+            }))
+            .unwrap();
+        assert_eq!(
+            caps.len(),
+            1,
+            "{unauth_op} must only declare target origin, got {caps:?}"
+        );
+    }
+
+    // 3. Same-origin `token_url` is deduplicated cleanly.
+    let same_origin_caps = tool
+        .invocation_capabilities(&json!({
+            "operation": "send",
+            "url": "https://idp.example.com/rpc",
+            "text": "same origin"
+        }))
+        .unwrap();
+    assert_eq!(same_origin_caps.len(), 1);
+
+    // 4. SSRF-disallowed `token_url` fails closed with `SdkError::CapabilityDenied`.
+    let ssrf_provider = Arc::new(OAuth2ClientCredentialsProvider::new(
+        "http://127.0.0.1:8080/token",
+        "oms-client",
+        SecretString::new("oauth-secret"),
+        Vec::new(),
+    ));
+    let ssrf_tool = A2aClientTool::new(A2aClientConfig {
+        auth: OutboundAuth::OAuth2ClientCredentials(ssrf_provider),
+        ..A2aClientConfig::default()
+    })
+    .unwrap();
+    let err = ssrf_tool
+        .invocation_capabilities(&json!({
+            "operation": "send",
+            "url": "https://agent.example.com/rpc",
+            "text": "blocked"
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "SSRF-violating token_url must return CapabilityDenied, got {err:?}"
+    );
 }

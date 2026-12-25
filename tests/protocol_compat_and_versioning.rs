@@ -16,7 +16,8 @@ use oms_a2a::{
     HEADER_A2A_EXTENSIONS, HEADER_A2A_VERSION,
     auth::{BearerTokenAuthenticator, TlsClientConfig},
     compat::{
-        ProtocolVersion, V03AgentCard, V03Message, V03OAuthFlows, V03Part, V03Task, v1_card_to_v03,
+        MAX_EXPANDED_SECURITY_REQUIREMENTS, ProtocolVersion, V03AgentCard, V03Message,
+        V03OAuthFlows, V03Part, V03Task, parse_agent_card_any_version, v1_card_to_v03,
         v03_card_to_v1,
     },
     error::{A2aError, ErrorDetail, HttpErrorBody, JsonRpcErrorObject},
@@ -785,4 +786,476 @@ fn v03_compat_strips_signatures_selects_v03_interface_validates_kinds_data_conte
         .is_err(),
         "V03Task without required contextId must be rejected"
     );
+}
+
+fn four_flow_v03_oauth_scheme() -> serde_json::Value {
+    json!({
+        "type": "oauth2",
+        "flows": {
+            "implicit": {
+                "authorizationUrl": "https://idp.example.com/auth",
+                "scopes": {"read": "Read"}
+            },
+            "password": {
+                "tokenUrl": "https://idp.example.com/token",
+                "scopes": {"read": "Read"}
+            },
+            "clientCredentials": {
+                "tokenUrl": "https://idp.example.com/token",
+                "scopes": {"read": "Read"}
+            },
+            "authorizationCode": {
+                "authorizationUrl": "https://idp.example.com/auth",
+                "tokenUrl": "https://idp.example.com/token",
+                "scopes": {"read": "Read"}
+            }
+        }
+    })
+}
+
+#[test]
+fn v03_security_expansion_caps_cartesian_blowup_across_card_and_skills() {
+    // 1. 14 multi-flow (4-flow) OAuth2 schemes in one security requirement would expand to 4^14
+    //    combinations without a cap; both `parse_agent_card_any_version` and `v03_card_to_v1`
+    //    must reject it fast with `A2aError::Codec`.
+    let mut schemes = serde_json::Map::new();
+    let mut req_entry = serde_json::Map::new();
+    for idx in 0..14 {
+        let name = format!("oauth_{idx}");
+        schemes.insert(name.clone(), four_flow_v03_oauth_scheme());
+        req_entry.insert(name, json!(["read"]));
+    }
+    let bomb_card_json = json!({
+        "protocolVersion": "0.3.0",
+        "name": "Cartesian Expansion Card",
+        "description": "Triggers exponential OAuth2 flow expansion",
+        "url": "https://agent.example.com/rpc",
+        "version": "1.0.0",
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [],
+        "securitySchemes": schemes,
+        "security": [req_entry]
+    });
+    let bomb_str = serde_json::to_string(&bomb_card_json).unwrap();
+    let parse_err = parse_agent_card_any_version(&bomb_str).unwrap_err();
+    assert!(
+        matches!(parse_err, A2aError::Codec { .. }),
+        "expected Codec error for exponential v0.3.0 security expansion, got {parse_err:?}"
+    );
+    let bomb_v03: V03AgentCard = serde_json::from_value(bomb_card_json).unwrap();
+    let convert_err = v03_card_to_v1(bomb_v03).unwrap_err();
+    assert!(
+        matches!(convert_err, A2aError::Codec { .. }),
+        "expected Codec error from v03_card_to_v1, got {convert_err:?}"
+    );
+
+    // 2. Exactly `MAX_EXPANDED_SECURITY_REQUIREMENTS` (4^4 = 256) combinations succeeds when
+    //    skills add zero entries, and fails once a skill pushes the cumulative total to 257.
+    let mut bounded_schemes = serde_json::Map::new();
+    let mut bounded_req = serde_json::Map::new();
+    for idx in 0..4 {
+        let name = format!("oauth_{idx}");
+        bounded_schemes.insert(name.clone(), four_flow_v03_oauth_scheme());
+        bounded_req.insert(name, json!(["read"]));
+    }
+    let exact_cap_json = json!({
+        "protocolVersion": "0.3.0",
+        "name": "Exact Cap Card",
+        "description": "Exactly 256 expanded combinations",
+        "url": "https://agent.example.com/rpc",
+        "version": "1.0.0",
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [
+            {
+                "id": "s1",
+                "name": "Skill 1",
+                "description": "No extra security requirements",
+                "tags": ["t"]
+            }
+        ],
+        "securitySchemes": bounded_schemes.clone(),
+        "security": [bounded_req.clone()]
+    });
+    let exact_v1 = v03_card_to_v1(serde_json::from_value(exact_cap_json).unwrap()).unwrap();
+    assert_eq!(
+        exact_v1.security_requirements.len(),
+        MAX_EXPANDED_SECURITY_REQUIREMENTS
+    );
+
+    let over_cap_skill_json = json!({
+        "protocolVersion": "0.3.0",
+        "name": "Over Cap Skill Card",
+        "description": "256 card requirements + 1 skill requirement = 257 > 256",
+        "url": "https://agent.example.com/rpc",
+        "version": "1.0.0",
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [
+            {
+                "id": "s1",
+                "name": "Skill 1",
+                "description": "Pushes cumulative expanded count over budget",
+                "tags": ["t"],
+                "security": [{}]
+            }
+        ],
+        "securitySchemes": bounded_schemes,
+        "security": [bounded_req]
+    });
+    let skill_err =
+        v03_card_to_v1(serde_json::from_value(over_cap_skill_json).unwrap()).unwrap_err();
+    assert!(
+        matches!(skill_err, A2aError::Codec { .. }),
+        "expected cumulative skill budget overflow to fail with Codec error, got {skill_err:?}"
+    );
+}
+
+fn minimal_version_test_card() -> AgentCard {
+    AgentCard {
+        name: "Version Enforcement Agent".to_owned(),
+        description: "Tests JSON-RPC version gating and REST cancel parity".to_owned(),
+        supported_interfaces: vec![
+            AgentInterface {
+                url: "http://127.0.0.1:0/rpc".to_owned(),
+                protocol_binding: PROTOCOL_BINDING_JSONRPC.to_owned(),
+                tenant: None,
+                protocol_version: "1.0".to_owned(),
+            },
+            AgentInterface {
+                url: "http://127.0.0.1:0".to_owned(),
+                protocol_binding: PROTOCOL_BINDING_HTTP_JSON.to_owned(),
+                tenant: None,
+                protocol_version: "1.0".to_owned(),
+            },
+        ],
+        provider: None,
+        version: "1.0.0".to_owned(),
+        documentation_url: None,
+        capabilities: AgentCapabilities {
+            streaming: Some(true),
+            push_notifications: Some(false),
+            extensions: Vec::new(),
+            extended_agent_card: Some(false),
+        },
+        security_schemes: BTreeMap::new(),
+        security_requirements: Vec::new(),
+        default_input_modes: vec!["text/plain".to_owned()],
+        default_output_modes: vec!["text/plain".to_owned()],
+        skills: Vec::new(),
+        signatures: Vec::new(),
+        icon_url: None,
+    }
+}
+
+async fn post_jsonrpc(
+    http: &PinnedHttpClient,
+    base_url: &str,
+    version_hdr: Option<&str>,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer rpc-ver-token"),
+    );
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some(ver) = version_hdr {
+        hdrs.insert(HEADER_A2A_VERSION, HeaderValue::from_str(ver).unwrap());
+    }
+    let resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &format!("{base_url}/rpc"),
+            purpose: UrlPurpose::A2aEndpoint,
+            headers: hdrs,
+            body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+#[tokio::test]
+async fn jsonrpc_server_enforces_supported_versions_and_rejects_mismatched_method_version() {
+    let token = SecretString::new("rpc-ver-token");
+    let caller = CallerIdentity::new("rpc-user", None, ["tasks:*"], "Bearer").unwrap();
+    let http = PinnedHttpClient::new(
+        NetPolicy::insecure_loopback_for_tests(),
+        &TlsClientConfig::default(),
+    )
+    .unwrap();
+
+    let spawn_with_versions = |versions: Vec<ProtocolVersion>| {
+        let tok = token.clone();
+        let clr = caller.clone();
+        async move {
+            let rt = Arc::new(TaskRuntime::new(
+                minimal_version_test_card(),
+                None,
+                Arc::new(EchoExecutor),
+                RuntimeLimits::default(),
+            ));
+            A2aServer::new(
+                rt,
+                Arc::new(BearerTokenAuthenticator::default().with_token(tok, clr)),
+                None,
+                A2aServerConfig {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    supported_versions: versions,
+                    net_policy: NetPolicy::insecure_loopback_for_tests(),
+                    ..A2aServerConfig::default()
+                },
+            )
+            .unwrap()
+            .bind_and_spawn()
+            .await
+            .unwrap()
+        }
+    };
+
+    let v1_only = spawn_with_versions(vec![ProtocolVersion::V1_0]).await;
+    let v03_only = spawn_with_versions(vec![ProtocolVersion::V0_3]).await;
+    let dual = spawn_with_versions(vec![ProtocolVersion::V1_0, ProtocolVersion::V0_3]).await;
+
+    let v03_send = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "message/send",
+        "params": {
+            "message": {
+                "kind": "message",
+                "messageId": "m-v03-1",
+                "role": "user",
+                "parts": [{"kind": "text", "text": "hello"}]
+            }
+        }
+    });
+    let v1_send = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "m-v1-1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "hello"}]
+            }
+        }
+    });
+    let v1_list = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "ListTasks",
+        "params": {}
+    });
+
+    // 1. V1_0-only server MUST reject v0.3 `message/send` with VersionNotSupported (-32009),
+    //    while accepting v1.0 `SendMessage`.
+    let resp_v1_reject =
+        post_jsonrpc(&http, &v1_only.base_url(), Some("1.0"), v03_send.clone()).await;
+    assert_eq!(
+        resp_v1_reject["error"]["code"],
+        json!(-32009),
+        "V1_0-only server must reject v0.3 method with VersionNotSupported: {resp_v1_reject}"
+    );
+    let resp_v1_ok = post_jsonrpc(&http, &v1_only.base_url(), Some("1.0"), v1_send.clone()).await;
+    assert!(
+        resp_v1_ok.get("result").is_some(),
+        "V1_0-only server must accept v1.0 SendMessage: {resp_v1_ok}"
+    );
+
+    // 2. V0_3-only server MUST reject v1.0 `ListTasks` and `SendMessage` with VersionNotSupported
+    //    (-32009), while accepting v0.3 `message/send`.
+    let resp_v03_reject_list =
+        post_jsonrpc(&http, &v03_only.base_url(), Some("0.3"), v1_list.clone()).await;
+    assert_eq!(
+        resp_v03_reject_list["error"]["code"],
+        json!(-32009),
+        "V0_3-only server must reject v1.0 ListTasks: {resp_v03_reject_list}"
+    );
+    let resp_v03_reject_send =
+        post_jsonrpc(&http, &v03_only.base_url(), Some("0.3"), v1_send.clone()).await;
+    assert_eq!(
+        resp_v03_reject_send["error"]["code"],
+        json!(-32009),
+        "V0_3-only server must reject v1.0 SendMessage: {resp_v03_reject_send}"
+    );
+    let resp_v03_ok =
+        post_jsonrpc(&http, &v03_only.base_url(), Some("0.3"), v03_send.clone()).await;
+    assert!(
+        resp_v03_ok.get("result").is_some(),
+        "V0_3-only server must accept v0.3 message/send: {resp_v03_ok}"
+    );
+
+    // 3. Dual-version server MUST reject mismatched method vs negotiated header with
+    //    MethodNotFound (-32601), while accepting matching version pairs.
+    let dual_mismatch_v03_method =
+        post_jsonrpc(&http, &dual.base_url(), Some("1.0"), v03_send.clone()).await;
+    assert_eq!(
+        dual_mismatch_v03_method["error"]["code"],
+        json!(-32601),
+        "dual server must reject v0.3 method under A2A-Version: 1.0: {dual_mismatch_v03_method}"
+    );
+    let dual_mismatch_v1_method =
+        post_jsonrpc(&http, &dual.base_url(), Some("0.3"), v1_send.clone()).await;
+    assert_eq!(
+        dual_mismatch_v1_method["error"]["code"],
+        json!(-32601),
+        "dual server must reject v1.0 SendMessage under A2A-Version: 0.3: {dual_mismatch_v1_method}"
+    );
+    let dual_mismatch_v1_list = post_jsonrpc(&http, &dual.base_url(), None, v1_list).await;
+    assert_eq!(
+        dual_mismatch_v1_list["error"]["code"],
+        json!(-32601),
+        "dual server must reject v1.0 ListTasks under default v0.3 negotiation: {dual_mismatch_v1_list}"
+    );
+    assert!(
+        post_jsonrpc(&http, &dual.base_url(), Some("1.0"), v1_send)
+            .await
+            .get("result")
+            .is_some()
+    );
+    assert!(
+        post_jsonrpc(&http, &dual.base_url(), Some("0.3"), v03_send)
+            .await
+            .get("result")
+            .is_some()
+    );
+
+    v1_only.shutdown();
+    v03_only.shutdown();
+    dual.shutdown();
+}
+
+struct BlockingExecutor {
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl A2aExecutor for BlockingExecutor {
+    async fn execute(
+        &self,
+        _ctx: ExecutionContext,
+        sink: TaskEventSink,
+    ) -> Result<ExecutionOutcome, A2aError> {
+        sink.update_status(TaskState::Working, None, None)?;
+        self.release.notified().await;
+        sink.update_status(TaskState::Completed, None, None)?;
+        Ok(ExecutionOutcome::TaskUpdated)
+    }
+}
+
+#[tokio::test]
+async fn rest_cancel_task_accepts_empty_string_tenant_as_none() {
+    let token = SecretString::new("cancel-parity-tok");
+    let caller = CallerIdentity::new("cancel-user", None, ["tasks:*"], "Bearer").unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let runtime = Arc::new(TaskRuntime::new(
+        minimal_version_test_card(),
+        None,
+        Arc::new(BlockingExecutor {
+            release: Arc::clone(&release),
+        }),
+        RuntimeLimits::default(),
+    ));
+    let server = A2aServer::new(
+        runtime,
+        Arc::new(BearerTokenAuthenticator::default().with_token(token, caller)),
+        None,
+        A2aServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            net_policy: NetPolicy::insecure_loopback_for_tests(),
+            ..A2aServerConfig::default()
+        },
+    )
+    .unwrap()
+    .bind_and_spawn()
+    .await
+    .unwrap();
+    let base = server.base_url();
+    let http = PinnedHttpClient::new(
+        NetPolicy::insecure_loopback_for_tests(),
+        &TlsClientConfig::default(),
+    )
+    .unwrap();
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer cancel-parity-tok"),
+    );
+    hdrs.insert(HEADER_A2A_VERSION, HeaderValue::from_static("1.0"));
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+
+    let create_resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &format!("{base}/message:send"),
+            purpose: UrlPurpose::A2aEndpoint,
+            headers: hdrs.clone(),
+            body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "tenant": "",
+                    "message": {
+                        "messageId": "m-rest-cancel",
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "stay working"}]
+                    },
+                    "configuration": {"returnImmediately": true}
+                }))
+                .unwrap(),
+            ),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status, StatusCode::OK);
+    let created: serde_json::Value = serde_json::from_slice(&create_resp.body).unwrap();
+    let task_id = created["task"]["id"].as_str().unwrap();
+
+    // REST `POST /tasks/{id}:cancel` with ProtoJSON default `{"tenant": ""}` MUST treat `""` as
+    // `None` (parity with `SendMessageRequest` and JSON-RPC/gRPC `CancelTask`).
+    let cancel_resp = http
+        .send_buffered(TransportRequest {
+            method: Method::POST,
+            url: &format!("{base}/tasks/{task_id}:cancel"),
+            purpose: UrlPurpose::A2aEndpoint,
+            headers: hdrs,
+            body: Bytes::from_static(br#"{"tenant": ""}"#),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_resp.status,
+        StatusCode::OK,
+        "REST cancel with empty-string tenant failed: {}",
+        String::from_utf8_lossy(&cancel_resp.body)
+    );
+    let canceled: serde_json::Value = serde_json::from_slice(&cancel_resp.body).unwrap();
+    assert_eq!(canceled["status"]["state"], json!("TASK_STATE_CANCELED"));
+
+    release.notify_waiters();
+    server.shutdown();
 }
