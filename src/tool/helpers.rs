@@ -1,7 +1,7 @@
 //! Helper types, argument builders, secret-scrubbing JSON traversal, and UTF-8 truncation for
 //! [`crate::tool::A2aClientTool`].
 
-use oms_contracts::NetworkProtocol;
+use oms_contracts::{NetworkProtocol, SecretHandleId};
 use serde::Deserialize;
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(crate) struct A2aToolInput {
     pub(crate) operation: String,
     pub(crate) url: String,
@@ -52,11 +53,11 @@ pub(crate) struct A2aToolInput {
     #[serde(default)]
     pub(crate) webhook_url: Option<String>,
     #[serde(default)]
-    pub(crate) webhook_token: Option<String>,
+    pub(crate) webhook_token_handle: Option<SecretHandleId>,
     #[serde(default)]
     pub(crate) webhook_auth_scheme: Option<String>,
     #[serde(default)]
-    pub(crate) webhook_auth_credentials: Option<String>,
+    pub(crate) webhook_auth_credentials_handle: Option<SecretHandleId>,
     #[serde(default)]
     pub(crate) metadata: Option<MetadataMap>,
     #[serde(default)]

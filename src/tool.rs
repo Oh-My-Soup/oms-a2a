@@ -4,7 +4,7 @@
 
 mod helpers;
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 use helpers::{
@@ -14,8 +14,8 @@ use helpers::{
 };
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode,
-    RedirectPolicy as ContractRedirectPolicy, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    RedirectPolicy as ContractRedirectPolicy, SchedulingClass, SecretHandleId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
@@ -46,6 +46,45 @@ pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 /// Maximum streaming events collected in a single `stream` or `subscribe` tool invocation.
 pub const DEFAULT_MAX_TOOL_STREAM_EVENTS: usize = 256;
 
+const PUSH_TOKEN_OPERATION: &str = "a2a.push_config.token";
+const PUSH_AUTH_OPERATION: &str = "a2a.push_config.auth_credentials";
+
+/// Host-owned secret resolver for payload credentials that cannot be injected as HTTP headers.
+#[async_trait]
+pub trait A2aToolSecretBroker: Send + Sync + fmt::Debug {
+    async fn resolve_secret(
+        &self,
+        handle: &SecretHandleId,
+        destination_origin: &str,
+        operation: &str,
+    ) -> Result<SecretString, A2aError>;
+}
+
+/// Default resolver used by [`A2aClientTool`]; every secret handle fails closed.
+#[derive(Debug, Default)]
+pub struct DenyAllA2aToolSecretBroker;
+
+#[async_trait]
+impl A2aToolSecretBroker for DenyAllA2aToolSecretBroker {
+    async fn resolve_secret(
+        &self,
+        _handle: &SecretHandleId,
+        _destination_origin: &str,
+        _operation: &str,
+    ) -> Result<SecretString, A2aError> {
+        Err(A2aError::PermissionDenied {
+            message: "A2A tool secret handle has no configured host broker".to_owned(),
+            required_scope: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ResolvedToolSecrets {
+    webhook_token: Option<SecretString>,
+    webhook_auth_credentials: Option<SecretString>,
+}
+
 /// OMS Slot 3 [`Tool`] (`name: "a2a"`) bridging OMS agents to external A2A servers across
 /// JSON-RPC 2.0, HTTP+JSON/REST, and gRPC/HTTP2 under fail-closed [`crate::net_policy::NetPolicy`]
 /// SSRF checks and secret redaction.
@@ -54,6 +93,7 @@ pub struct A2aClientTool {
     client: A2aClient,
     max_output_bytes: usize,
     max_stream_events: usize,
+    secret_broker: Arc<dyn A2aToolSecretBroker>,
 }
 
 impl fmt::Debug for A2aClientTool {
@@ -63,6 +103,7 @@ impl fmt::Debug for A2aClientTool {
             .field("client", &self.client)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_stream_events", &self.max_stream_events)
+            .field("secret_broker", &"<host-owned>")
             .finish()
     }
 }
@@ -90,6 +131,7 @@ impl A2aClientTool {
             client,
             max_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
             max_stream_events: DEFAULT_MAX_TOOL_STREAM_EVENTS,
+            secret_broker: Arc::new(DenyAllA2aToolSecretBroker),
         })
     }
 
@@ -105,6 +147,12 @@ impl A2aClientTool {
         self
     }
 
+    /// Attach the host-owned broker used to resolve approved opaque secret handles.
+    pub fn with_secret_broker(mut self, broker: Arc<dyn A2aToolSecretBroker>) -> Self {
+        self.secret_broker = broker;
+        self
+    }
+
     /// Borrow the underlying [`A2aClient`].
     pub const fn client(&self) -> &A2aClient {
         &self.client
@@ -117,6 +165,85 @@ impl A2aClientTool {
                 ContractRedirectPolicy::DenyAll
             }
         }
+    }
+
+    fn has_secret_grant(
+        granted: &[CapabilitySpec],
+        handle: &SecretHandleId,
+        destination_origin: &str,
+        operation: &str,
+    ) -> bool {
+        granted.iter().any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::SecretUse {
+                    secret_handle,
+                    destination_origin: granted_origin,
+                    operation: granted_operation,
+                } if secret_handle == handle
+                    && granted_origin == destination_origin
+                    && granted_operation == operation
+            )
+        })
+    }
+
+    async fn resolve_invocation_secrets(
+        &self,
+        input: &A2aToolInput,
+        granted: &[CapabilitySpec],
+    ) -> Result<ResolvedToolSecrets, A2aError> {
+        let has_handles =
+            input.webhook_token_handle.is_some() || input.webhook_auth_credentials_handle.is_some();
+        if !has_handles {
+            return Ok(ResolvedToolSecrets::default());
+        }
+        if input.operation != "push_config_create" {
+            return Err(A2aError::invalid_field(
+                "operation",
+                "webhook secret handles are valid only for push_config_create",
+            ));
+        }
+
+        let parsed = self
+            .client
+            .config()
+            .net_policy
+            .validate_url_syntax(&input.url, UrlPurpose::A2aEndpoint)?;
+        let destination_origin = canonical_origin(&parsed);
+        let mut resolved = ResolvedToolSecrets::default();
+
+        if let Some(handle) = &input.webhook_token_handle {
+            if !Self::has_secret_grant(granted, handle, &destination_origin, PUSH_TOKEN_OPERATION) {
+                return Err(A2aError::PermissionDenied {
+                    message: format!(
+                        "SecretUse for webhook token handle `{handle}` was not granted"
+                    ),
+                    required_scope: None,
+                });
+            }
+            resolved.webhook_token = Some(
+                self.secret_broker
+                    .resolve_secret(handle, &destination_origin, PUSH_TOKEN_OPERATION)
+                    .await?,
+            );
+        }
+        if let Some(handle) = &input.webhook_auth_credentials_handle {
+            if !Self::has_secret_grant(granted, handle, &destination_origin, PUSH_AUTH_OPERATION) {
+                return Err(A2aError::PermissionDenied {
+                    message: format!(
+                        "SecretUse for webhook auth handle `{handle}` was not granted"
+                    ),
+                    required_scope: None,
+                });
+            }
+            resolved.webhook_auth_credentials = Some(
+                self.secret_broker
+                    .resolve_secret(handle, &destination_origin, PUSH_AUTH_OPERATION)
+                    .await?,
+            );
+        }
+
+        Ok(resolved)
     }
 
     async fn resolve_interface(&self, input: &A2aToolInput) -> Result<SelectedInterface, A2aError> {
@@ -179,6 +306,7 @@ impl A2aClientTool {
         &self,
         input: A2aToolInput,
         ctx: &ToolExecutionContext,
+        secrets: &ResolvedToolSecrets,
     ) -> Result<serde_json::Value, A2aError> {
         if input.allow_jku_fetch == Some(true) {
             return Err(A2aError::PermissionDenied {
@@ -272,10 +400,7 @@ impl A2aClientTool {
                         .as_ref()
                         .map(|scheme| AuthenticationInfo {
                             scheme: scheme.clone(),
-                            credentials: input
-                                .webhook_auth_credentials
-                                .clone()
-                                .map(SecretString::new),
+                            credentials: secrets.webhook_auth_credentials.clone(),
                         });
                 let cfg = TaskPushNotificationConfig {
                     tenant: iface.tenant.clone(),
@@ -286,7 +411,7 @@ impl A2aClientTool {
                         .transpose()?,
                     task_id: Some(task_id),
                     url: webhook_url.to_owned(),
-                    token: input.webhook_token.clone().map(SecretString::new),
+                    token: secrets.webhook_token.clone(),
                     authentication,
                 };
                 let created = self
@@ -515,6 +640,7 @@ impl Tool for A2aClientTool {
             description: "Interact with external Agent2Agent (A2A) v1.0.1 / v0.3.0 servers over JSON-RPC, HTTP+JSON, or gRPC with SSRF protection and JWS verification.".to_owned(),
             input_schema_json: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "operation": {
                         "type": "string",
@@ -551,9 +677,9 @@ impl Tool for A2aClientTool {
                     "includeArtifacts": { "type": "boolean" },
                     "configId": { "type": "string" },
                     "webhookUrl": { "type": "string" },
-                    "webhookToken": { "type": "string" },
+                    "webhookTokenHandle": { "type": "string", "minLength": 1 },
                     "webhookAuthScheme": { "type": "string" },
-                    "webhookAuthCredentials": { "type": "string" },
+                    "webhookAuthCredentialsHandle": { "type": "string", "minLength": 1 },
                     "metadata": { "type": "object" },
                     "forceRefresh": { "type": "boolean" },
                     "cardJson": { "type": "string" },
@@ -598,7 +724,7 @@ impl Tool for A2aClientTool {
             redirect_policy,
         });
 
-        let mut declared_origins = vec![primary_origin];
+        let mut declared_origins = vec![primary_origin.clone()];
         if let Some(jwks_url) = &input.jwks_url {
             let parsed_jwks = policy
                 .validate_url_syntax(jwks_url, UrlPurpose::Jwks)
@@ -660,6 +786,20 @@ impl Tool for A2aClientTool {
                     .validate_url_syntax(webhook_url, UrlPurpose::PushWebhook)
                     .map_err(|err| SdkError::CapabilityDenied(err.public_message()))?;
             }
+            if let Some(handle) = &input.webhook_token_handle {
+                caps.push(CapabilitySpec::SecretUse {
+                    secret_handle: handle.clone(),
+                    destination_origin: primary_origin.clone(),
+                    operation: PUSH_TOKEN_OPERATION.to_owned(),
+                });
+            }
+            if let Some(handle) = &input.webhook_auth_credentials_handle {
+                caps.push(CapabilitySpec::SecretUse {
+                    secret_handle: handle.clone(),
+                    destination_origin: primary_origin,
+                    operation: PUSH_AUTH_OPERATION.to_owned(),
+                });
+            }
         }
 
         Ok(caps)
@@ -676,19 +816,32 @@ impl Tool for A2aClientTool {
             ));
         }
 
-        let input: A2aToolInput =
-            serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid a2a tool arguments: {err}"))
+        let ToolInvocation {
+            arguments_json,
+            granted_capabilities,
+            ..
+        } = invocation;
+        let input: A2aToolInput = serde_json::from_value(arguments_json).map_err(|err| {
+            SdkError::InvalidArgument(format!("invalid a2a tool arguments: {err}"))
+        })?;
+        let resolved_secrets = self
+            .resolve_invocation_secrets(&input, &granted_capabilities)
+            .await
+            .map_err(|err| {
+                let message = err.public_message();
+                if matches!(err, A2aError::PermissionDenied { .. }) {
+                    SdkError::CapabilityDenied(message)
+                } else {
+                    SdkError::InvalidArgument(message)
+                }
             })?;
-
-        let mut secrets_owned: Vec<SecretString> = Vec::new();
-        if let Some(tok) = &input.webhook_token {
-            secrets_owned.push(SecretString::new(tok.clone()));
-        }
-        if let Some(creds) = &input.webhook_auth_credentials {
-            secrets_owned.push(SecretString::new(creds.clone()));
-        }
-        let secret_refs: Vec<&SecretString> = secrets_owned.iter().collect();
+        let secret_refs: Vec<&SecretString> = [
+            resolved_secrets.webhook_token.as_ref(),
+            resolved_secrets.webhook_auth_credentials.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
         let safe_url = redact_url_for_debug(&input.url);
         let op_name = input.operation.clone();
@@ -700,7 +853,7 @@ impl Tool for A2aClientTool {
             )
             .await?;
 
-        match self.execute_operation(input, &ctx).await {
+        match self.execute_operation(input, &ctx, &resolved_secrets).await {
             Ok(mut details) => {
                 scrub_tool_details_json(&mut details, &secret_refs);
                 let rendered = serde_json::to_string_pretty(&details).unwrap_or_default();

@@ -48,6 +48,9 @@ a fail-closed `oms-mesh` gateway bridge, an `oms_sdk::Tool` (`name: "a2a"`), and
      constant-time comparison (`subtle::ConstantTimeEq`).
    - Query API keys, bearer tokens, Basic credentials, and webhook tokens are stripped on
      cross-origin redirects and scrubbed via `oms-security-runtime` before reaching errors or logs.
+   - `A2aClientTool` accepts only opaque `webhookTokenHandle` and
+     `webhookAuthCredentialsHandle` values. The host resolves them after an exact,
+     origin-bound `SecretUse` grant; raw callback credentials are rejected from tool arguments.
 4. **Multi-Tenant Authorization & Extended Agent Card Gating**:
    - Every runtime task operation enforces `(tenant, principal)` ownership before exposing state,
      returning uniform `TaskNotFoundError` without leaking task existence across tenants/callers.

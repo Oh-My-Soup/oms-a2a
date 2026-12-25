@@ -38,11 +38,11 @@ use oms_a2a::{
         VerificationPolicy, canonicalize_agent_card, canonicalize_agent_card_json, format_es6_f64,
         parse_protected_header, sign_agent_card, sign_agent_card_in_place, verify_agent_card_json,
     },
-    tool::{A2A_TOOL_NAME, A2aClientTool},
+    tool::{A2A_TOOL_NAME, A2aClientTool, A2aToolSecretBroker},
 };
 use oms_contracts::{
     BranchId, CapabilitySpec, ContentBlock, LogicalCallId, NetworkProtocol,
-    RedirectPolicy as ContractRedirectPolicy, SessionId, ToolInvocation, TurnId,
+    RedirectPolicy as ContractRedirectPolicy, SecretHandleId, SessionId, ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
@@ -53,6 +53,28 @@ use rsa::{BigUint, RsaPublicKey, traits::PublicKeyParts as _};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+#[derive(Debug)]
+struct StaticToolSecretBroker {
+    secrets: BTreeMap<SecretHandleId, SecretString>,
+}
+
+#[async_trait]
+impl A2aToolSecretBroker for StaticToolSecretBroker {
+    async fn resolve_secret(
+        &self,
+        handle: &SecretHandleId,
+        _destination_origin: &str,
+        _operation: &str,
+    ) -> Result<SecretString, A2aError> {
+        self.secrets
+            .get(handle)
+            .cloned()
+            .ok_or_else(|| A2aError::PermissionDenied {
+                message: format!("unknown test secret handle `{handle}`"),
+                required_scope: None,
+            })
+    }
+}
 fn sample_card(base_url: &str) -> AgentCard {
     AgentCard {
         name: "Signed Test Agent".to_owned(),
@@ -354,14 +376,28 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
         auth: OutboundAuth::HttpBearer { token },
         ..A2aClientConfig::default()
     };
+    let secret_tok = "ultra-secret-webhook-token-9999";
+    let secret_cred = "ultra-secret-webhook-cred-8888";
+    let token_handle = SecretHandleId::new("a2a-webhook-token").unwrap();
+    let auth_handle = SecretHandleId::new("a2a-webhook-auth").unwrap();
+    let secret_broker = StaticToolSecretBroker {
+        secrets: BTreeMap::from([
+            (token_handle.clone(), SecretString::new(secret_tok)),
+            (auth_handle.clone(), SecretString::new(secret_cred)),
+        ]),
+    };
     let tool = Arc::new(
         A2aClientTool::new(tool_cfg)
             .unwrap()
-            .with_max_output_bytes(1_024),
+            .with_max_output_bytes(1_024)
+            .with_secret_broker(Arc::new(secret_broker)),
     );
     let run_tool = |args: serde_json::Value| {
         let tool_clone = Arc::clone(&tool);
         async move {
+            let granted_capabilities = tool_clone
+                .invocation_capabilities(&args)
+                .unwrap_or_default();
             let invocation = ToolInvocation {
                 logical_call_id: LogicalCallId::new(1),
                 tool_id: A2A_TOOL_NAME.to_owned(),
@@ -370,7 +406,7 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
                 branch_id: BranchId::initial(),
                 turn_id: TurnId::initial(),
                 binding: None,
-                granted_capabilities: Vec::new(),
+                granted_capabilities,
             };
             let ctx = ToolExecutionContext {
                 host_caps: Arc::new(DenyAllHostCapProxy::new("network-only")),
@@ -466,18 +502,55 @@ async fn a2a_client_tool_enforces_redirect_policy_origin_confinement_jku_ban_red
         oms_a2a::model::SendMessageResponse::Message(_) => panic!("expected Task"),
     };
 
-    let secret_tok = "ultra-secret-webhook-token-9999";
-    let secret_cred = "ultra-secret-webhook-cred-8888";
-    let push_out = run_tool(json!({
+    let push_args = json!({
         "operation": "push_config_create",
         "url": base,
         "taskId": task_id.as_str(),
         "webhookUrl": "http://127.0.0.1:9999/hook?api_key=leak-query-param",
-        "webhookToken": secret_tok,
+        "webhookTokenHandle": token_handle.as_str(),
         "webhookAuthScheme": "Bearer",
+        "webhookAuthCredentialsHandle": auth_handle.as_str()
+    });
+    let serialized_args = serde_json::to_string(&push_args).unwrap();
+    assert!(!serialized_args.contains(secret_tok));
+    assert!(!serialized_args.contains(secret_cred));
+
+    let raw_secret_args = json!({
+        "operation": "push_config_create",
+        "url": base,
+        "taskId": task_id.as_str(),
+        "webhookUrl": "http://127.0.0.1:9999/hook",
+        "webhookToken": secret_tok,
         "webhookAuthCredentials": secret_cred
-    }))
-    .await;
+    });
+    assert!(
+        tool.invocation_capabilities(&raw_secret_args).is_err(),
+        "legacy raw credential fields must be rejected"
+    );
+
+    let missing_grants = tool
+        .execute(
+            ToolInvocation {
+                logical_call_id: LogicalCallId::new(2),
+                tool_id: A2A_TOOL_NAME.to_owned(),
+                arguments_json: push_args.clone(),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            },
+            ToolExecutionContext {
+                host_caps: Arc::new(DenyAllHostCapProxy::new("network-only")),
+                progress: ProgressReporter::noop(LogicalCallId::new(2)),
+                cancel: CancelSignal::never(),
+                earlier_settled: EarlierSettled::default(),
+            },
+        )
+        .await;
+    assert!(matches!(missing_grants, Err(SdkError::CapabilityDenied(_))));
+
+    let push_out = run_tool(push_args).await;
     assert!(
         !push_out.is_error,
         "push_out failed: {:?}",
