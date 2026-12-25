@@ -1,6 +1,6 @@
 //! `oms-a2a serve` and `oms-a2a bridge` CLI command runners.
 
-use std::{collections::BTreeMap, io::Write, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fmt, io::Write, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use clap::Args;
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Configuration flags for `oms-a2a serve`.
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct ServeArgs {
     /// Listen socket address (defaults to `127.0.0.1:8080`).
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -66,8 +66,32 @@ pub struct ServeArgs {
     pub sign_card: bool,
 }
 
+impl fmt::Debug for ServeArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ServeArgs")
+            .field("bind", &self.bind)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("mtls_ca", &self.mtls_ca)
+            .field(
+                "server_bearer",
+                &self.server_bearer.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "server_api_key",
+                &self.server_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("allow_anonymous", &self.allow_anonymous)
+            .field("sign_card", &self.sign_card)
+            .finish()
+    }
+}
+
 /// Configuration flags for `oms-a2a bridge`.
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct BridgeArgs {
     /// Listen socket address (defaults to `127.0.0.1:8090`).
     #[arg(long, default_value = "127.0.0.1:8090")]
@@ -87,6 +111,23 @@ pub struct BridgeArgs {
     /// Optional TLS private key PEM path.
     #[arg(long)]
     pub tls_key: Option<PathBuf>,
+}
+
+impl fmt::Debug for BridgeArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeArgs")
+            .field("bind", &self.bind)
+            .field("skills", &self.skills)
+            .field("peers", &self.peers)
+            .field(
+                "bridge_bearer",
+                &self.bridge_bearer.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .finish()
+    }
 }
 
 struct EchoCliExecutor;
@@ -185,21 +226,25 @@ pub(crate) async fn run_serve_command<W: Write>(
         args.allow_anonymous,
     )?;
 
-    let runtime = Arc::new(TaskRuntime::new(
-        card,
-        None,
-        Arc::new(EchoCliExecutor),
-        RuntimeLimits::default(),
-    ));
+    let net_policy = if allow_insecure_loopback {
+        NetPolicy::insecure_loopback_for_tests()
+    } else {
+        NetPolicy::strict()
+    };
+    let runtime = Arc::new(
+        TaskRuntime::new(
+            card,
+            None,
+            Arc::new(EchoCliExecutor),
+            RuntimeLimits::default(),
+        )
+        .with_net_policy(net_policy.clone()),
+    );
     let config = A2aServerConfig {
         bind_addr: args.bind,
         tls,
         jwks,
-        net_policy: if allow_insecure_loopback {
-            NetPolicy::insecure_loopback_for_tests()
-        } else {
-            NetPolicy::strict()
-        },
+        net_policy,
         ..A2aServerConfig::default()
     };
 
@@ -310,12 +355,10 @@ pub(crate) async fn run_bridge_command<W: Write>(
     );
 
     let authenticator = build_server_authenticator(args.bridge_bearer, None, false)?;
-    let runtime = Arc::new(TaskRuntime::new(
-        card,
-        None,
-        bridge,
-        RuntimeLimits::default(),
-    ));
+    let runtime = Arc::new(
+        TaskRuntime::new(card, None, bridge, RuntimeLimits::default())
+            .with_net_policy(net_policy.clone()),
+    );
     let server = A2aServer::new(
         runtime,
         authenticator,

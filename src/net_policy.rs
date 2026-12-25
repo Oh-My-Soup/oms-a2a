@@ -17,6 +17,8 @@
 //!   [`NetPolicy::with_allow_insecure_loopback_for_tests`] (default `false`), which permits only
 //!   loopback targets while continuing to block RFC 1918, CGNAT, metadata, ULA, and IPv6 bypasses.
 
+mod headers;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -26,15 +28,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use http::HeaderMap;
+pub use headers::{
+    MAX_EXTENSION_HEADER_SEGMENTS, MAX_EXTENSIONS_HEADER_BYTES, activated_extensions_header,
+    enforce_required_extensions, negotiate_a2a_version, negotiate_a2a_version_headers,
+    parse_a2a_extensions_headers,
+};
 use url::{Host, Url};
 
-use crate::{
-    HEADER_A2A_EXTENSIONS, HEADER_A2A_VERSION,
-    compat::ProtocolVersion,
-    error::A2aError,
-    model::{AgentCard, ExtensionUri, ids::redact_url_for_debug},
-};
+use crate::{error::A2aError, model::ids::redact_url_for_debug};
 
 /// Maximum number of resolved IP addresses retained per DNS lookup.
 pub const MAX_RESOLVED_ADDRS: usize = 32;
@@ -346,6 +347,13 @@ impl NetPolicy {
             ));
         }
 
+        if parsed.port() == Some(0) {
+            return Err(A2aError::invalid_field(
+                "url",
+                format!("{} URL must not specify port 0", purpose.label()),
+            ));
+        }
+
         let host = parsed.host().ok_or_else(|| {
             A2aError::invalid_field(
                 "url",
@@ -456,6 +464,19 @@ impl NetPolicy {
         let port = parsed.port_or_known_default().ok_or_else(|| {
             A2aError::invalid_field("url", format!("{} URL missing port", purpose.label()))
         })?;
+        if port == 0 {
+            return Err(A2aError::invalid_field(
+                "url",
+                format!("{} URL must not specify port 0", purpose.label()),
+            ));
+        }
+        if parsed.port() == Some(0) {
+            return Err(A2aError::invalid_field(
+                "url",
+                format!("{} URL must not specify port 0", purpose.label()),
+            ));
+        }
+
         let host = parsed.host().ok_or_else(|| {
             A2aError::invalid_field("url", format!("{} URL missing host", purpose.label()))
         })?;
@@ -704,13 +725,14 @@ impl NetPolicy {
             ));
         }
 
-        // Documentation 2001:db8::/32 and discard 100::/64
+        // Documentation 2001:db8::/32, benchmarking 2001:2::/48 (RFC 5180), and discard 100::/64
         if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+            || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
             || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
         {
             return Err(A2aError::invalid_field(
                 "url",
-                "SSRF blocked: reserved IPv6 documentation/discard range is forbidden",
+                "SSRF blocked: reserved IPv6 documentation/benchmarking/discard range is forbidden",
             ));
         }
 
@@ -781,128 +803,6 @@ pub fn canonical_origin(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let port = url.port_or_known_default().unwrap_or(0);
     format!("{scheme}://{host}:{port}")
-}
-
-/// Negotiate the `A2A-Version` HTTP / gRPC metadata header (Section 3.6 & 14.2.1).
-///
-/// - When the header is present and non-empty, validates exact `Major.Minor` matching (`"1.0"` or
-///   `"0.3"`) against `supported`, returning [`A2aError::VersionNotSupported`] (`-32009`) for
-///   unsupported versions or conflicting duplicate headers.
-/// - When absent or empty, falls back to `default_when_absent` (verified against `supported`).
-pub fn negotiate_a2a_version_headers(
-    headers: &HeaderMap,
-    supported: &[ProtocolVersion],
-    default_when_absent: ProtocolVersion,
-) -> Result<ProtocolVersion, A2aError> {
-    let mut selected_raw: Option<&str> = None;
-    for value in headers.get_all(HEADER_A2A_VERSION) {
-        let raw = value.to_str().map_err(|_err| {
-            A2aError::version_not_supported(
-                "<non-ascii>",
-                supported
-                    .iter()
-                    .map(|ver| ver.as_str().to_owned())
-                    .collect(),
-            )
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(prev) = selected_raw {
-            if prev != trimmed {
-                return Err(A2aError::version_not_supported(
-                    format!("{prev},{trimmed}"),
-                    supported
-                        .iter()
-                        .map(|ver| ver.as_str().to_owned())
-                        .collect(),
-                ));
-            }
-        } else {
-            selected_raw = Some(trimmed);
-        }
-    }
-
-    match selected_raw {
-        Some(raw) => ProtocolVersion::negotiate(Some(raw), supported),
-        None => {
-            if supported.contains(&default_when_absent) {
-                Ok(default_when_absent)
-            } else {
-                Err(A2aError::version_not_supported(
-                    default_when_absent.as_str(),
-                    supported
-                        .iter()
-                        .map(|ver| ver.as_str().to_owned())
-                        .collect(),
-                ))
-            }
-        }
-    }
-}
-
-/// Parse all `A2A-Extensions` header / gRPC metadata values into validated [`ExtensionUri`]s
-/// (Section 3.2.6 & 14.2.2).
-pub fn parse_a2a_extensions_headers(headers: &HeaderMap) -> Result<Vec<ExtensionUri>, A2aError> {
-    let mut extensions = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    for value in headers.get_all(HEADER_A2A_EXTENSIONS) {
-        let raw = value.to_str().map_err(|_err| {
-            A2aError::invalid_field(
-                HEADER_A2A_EXTENSIONS,
-                "A2A-Extensions header must be valid ASCII/UTF-8",
-            )
-        })?;
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if extensions.len() >= MAX_REQUEST_EXTENSIONS {
-                return Err(A2aError::invalid_field(
-                    HEADER_A2A_EXTENSIONS,
-                    format!(
-                        "A2A-Extensions exceeds maximum of {MAX_REQUEST_EXTENSIONS} extensions"
-                    ),
-                ));
-            }
-            let uri = ExtensionUri::new(trimmed).map_err(|err| {
-                A2aError::invalid_field(
-                    HEADER_A2A_EXTENSIONS,
-                    format!("invalid extension URI in A2A-Extensions header: {err}"),
-                )
-            })?;
-            if seen.insert(uri.clone()) {
-                extensions.push(uri);
-            }
-        }
-    }
-
-    Ok(extensions)
-}
-
-/// Enforce that `requested` includes every extension marked `required: true` in `card`
-/// (Section 3.3.4 & 4.6.3), returning [`A2aError::ExtensionSupportRequired`] (`-32008`) if any
-/// required extension is missing.
-pub fn enforce_required_extensions(
-    card: &AgentCard,
-    requested: &[ExtensionUri],
-) -> Result<(), A2aError> {
-    let missing: Vec<String> = card
-        .capabilities
-        .extensions
-        .iter()
-        .filter(|ext| ext.required)
-        .filter(|ext| !requested.contains(&ext.uri))
-        .map(|ext| ext.uri.as_str().to_owned())
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(A2aError::extension_support_required(missing))
-    }
 }
 
 fn normalize_hostname(raw: &str) -> String {

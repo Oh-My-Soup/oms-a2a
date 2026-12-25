@@ -3,10 +3,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::{
-    error::A2aError,
-    model::{AgentCapabilities, AgentCard, AgentExtension, AgentInterface, AgentSkill},
-};
+use crate::{error::A2aError, model::AgentCard};
 
 /// Maximum JSON recursion depth accepted during JCS canonicalization (`CS-37`).
 pub const MAX_JCS_DEPTH: usize = 128;
@@ -15,8 +12,9 @@ pub const MAX_JCS_DEPTH: usize = 128;
 ///
 /// Guarantees:
 /// - Object properties sorted strictly by UTF-16 code units (RFC 8785 Section 3.2.3).
-/// - IEEE-754 numbers serialized using ECMAScript `Number::toString(x, 10)` rules (Section 3.2.2.3),
-///   rejecting non-finite numbers and mapping `-0.0` to `"0"`.
+/// - IEEE-754 numbers serialized using ECMAScript `Number::toString(x, 10)` rules (Section 3.2.2.3)
+///   with shortest round-trip round-to-even tie-breaking, rejecting non-finite numbers and mapping
+///   `-0.0` to `"0"`.
 /// - Minimal string escaping (Section 3.2.2.2): only `\"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`,
 ///   and lowercase `\u00xx` for control characters `U+0000..=U+001F`.
 /// - Zero insignificant whitespace.
@@ -40,10 +38,14 @@ pub fn canonicalize_json_str(raw_json: &str) -> Result<String, A2aError> {
 /// - Preserves every `REQUIRED` field (even when empty) and every explicitly-set `optional` field
 ///   (`documentationUrl`, `iconUrl`, `capabilities.streaming`, `capabilities.pushNotifications`,
 ///   `capabilities.extendedAgentCard`, even when set to `false` or `""`).
-/// - Omits non-required fields with default/empty values.
+/// - Omits non-required fields with default/empty values across all nested structures
+///   (`capabilities`, `supportedInterfaces`, `skills`, `provider`, `securitySchemes`,
+///   `securityRequirements`) using the exact same filter pass as [`canonicalize_agent_card_json`].
 pub fn canonicalize_agent_card(card: &AgentCard) -> Result<String, A2aError> {
-    let filtered = filter_agent_card_value(card)?;
-    canonicalize_json_value(&filtered)
+    let raw = serde_json::to_value(card).map_err(|err| {
+        A2aError::canonicalization(format!("failed serializing AgentCard for JCS: {err}"))
+    })?;
+    canonicalize_agent_card_json(&raw)
 }
 
 /// Prepare and RFC 8785 canonicalize a raw JSON [`Value`] representing an Agent Card per A2A
@@ -60,34 +62,47 @@ pub fn canonicalize_agent_card_json(card_json: &Value) -> Result<String, A2aErro
         match key.as_str() {
             // Section 8.4.1 rule 3: always strip `signatures`.
             "signatures" => {}
-            // REQUIRED top-level fields: always preserve.
-            "name"
-            | "description"
-            | "version"
-            | "supportedInterfaces"
-            | "defaultInputModes"
-            | "defaultOutputModes"
-            | "skills" => {
-                let processed = match key.as_str() {
-                    "supportedInterfaces" => filter_interfaces_json(val),
-                    "skills" => filter_skills_json(val),
-                    _ => val.clone(),
-                };
-                out.insert(key.clone(), processed);
+            // REQUIRED top-level scalar/list fields: always preserve.
+            "name" | "description" | "version" | "defaultInputModes" | "defaultOutputModes" => {
+                out.insert(key.clone(), val.clone());
+            }
+            "supportedInterfaces" => {
+                out.insert(key.clone(), filter_interfaces_json(val));
+            }
+            "skills" => {
+                out.insert(key.clone(), filter_skills_json(val));
             }
             // REQUIRED capabilities object: apply child field-presence rules.
             "capabilities" => {
                 out.insert(key.clone(), filter_capabilities_json(val));
             }
-            // Non-required map/repeated/message fields: omit null, empty array, empty object, or
-            // default scalar values.
-            "securitySchemes" | "securityRequirements" | "provider" => {
-                if !is_default_non_required(val) {
-                    out.insert(key.clone(), val.clone());
+            // Non-required message/map/repeated fields: filter children and omit when empty/null.
+            "provider" => {
+                if !val.is_null() {
+                    let filtered = filter_provider_json(val);
+                    if !is_default_non_required(&filtered) {
+                        out.insert(key.clone(), filtered);
+                    }
+                }
+            }
+            "securitySchemes" => {
+                if !val.is_null() {
+                    let filtered = filter_security_schemes_json(val);
+                    if !is_default_non_required(&filtered) {
+                        out.insert(key.clone(), filtered);
+                    }
+                }
+            }
+            "securityRequirements" => {
+                if !val.is_null() {
+                    let filtered = filter_security_requirements_json(val);
+                    if !is_default_non_required(&filtered) {
+                        out.insert(key.clone(), filtered);
+                    }
                 }
             }
             // Explicit proto3 `optional string` (`documentationUrl`, `iconUrl`) and unknown
-            // forward-compatible fields: include whenever present and non-null.
+            // forward-compatible fields: include whenever present and non-null (even `""`).
             _ => {
                 if !val.is_null() {
                     out.insert(key.clone(), val.clone());
@@ -98,215 +113,18 @@ pub fn canonicalize_agent_card_json(card_json: &Value) -> Result<String, A2aErro
     canonicalize_json_value(&Value::Object(out))
 }
 
-fn filter_agent_card_value(card: &AgentCard) -> Result<Value, A2aError> {
-    let mut obj = Map::new();
-    // REQUIRED fields (always present even when empty).
-    obj.insert("name".to_owned(), Value::String(card.name.clone()));
-    obj.insert(
-        "description".to_owned(),
-        Value::String(card.description.clone()),
-    );
-    obj.insert("version".to_owned(), Value::String(card.version.clone()));
-    obj.insert(
-        "supportedInterfaces".to_owned(),
-        Value::Array(
-            card.supported_interfaces
-                .iter()
-                .map(filter_interface)
-                .collect(),
-        ),
-    );
-    obj.insert(
-        "capabilities".to_owned(),
-        filter_capabilities(&card.capabilities),
-    );
-    obj.insert(
-        "defaultInputModes".to_owned(),
-        Value::Array(
-            card.default_input_modes
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    obj.insert(
-        "defaultOutputModes".to_owned(),
-        Value::Array(
-            card.default_output_modes
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    obj.insert(
-        "skills".to_owned(),
-        Value::Array(
-            card.skills
-                .iter()
-                .map(filter_skill)
-                .collect::<Result<_, _>>()?,
-        ),
-    );
-
-    // Explicitly-present `optional` fields (keep even when empty string).
-    if let Some(doc_url) = &card.documentation_url {
-        obj.insert(
-            "documentationUrl".to_owned(),
-            Value::String(doc_url.clone()),
-        );
-    }
-    if let Some(icon_url) = &card.icon_url {
-        obj.insert("iconUrl".to_owned(), Value::String(icon_url.clone()));
-    }
-
-    // Optional message / repeated / map fields (omit when unset/empty).
-    if let Some(provider) = &card.provider {
-        let mut prov_map = Map::new();
-        prov_map.insert("url".to_owned(), Value::String(provider.url.clone()));
-        prov_map.insert(
-            "organization".to_owned(),
-            Value::String(provider.organization.clone()),
-        );
-        obj.insert("provider".to_owned(), Value::Object(prov_map));
-    }
-    if !card.security_schemes.is_empty() {
-        let val = serde_json::to_value(&card.security_schemes).map_err(|err| {
-            A2aError::canonicalization(format!("failed serializing securitySchemes: {err}"))
-        })?;
-        obj.insert("securitySchemes".to_owned(), val);
-    }
-    if !card.security_requirements.is_empty() {
-        let val = serde_json::to_value(&card.security_requirements).map_err(|err| {
-            A2aError::canonicalization(format!("failed serializing securityRequirements: {err}"))
-        })?;
-        obj.insert("securityRequirements".to_owned(), val);
-    }
-    // `signatures` is intentionally excluded per A2A Section 8.4.1 rule 3.
-    Ok(Value::Object(obj))
-}
-
-fn filter_interface(iface: &AgentInterface) -> Value {
-    let mut obj = Map::new();
-    obj.insert("url".to_owned(), Value::String(iface.url.clone()));
-    obj.insert(
-        "protocolBinding".to_owned(),
-        Value::String(iface.protocol_binding.clone()),
-    );
-    obj.insert(
-        "protocolVersion".to_owned(),
-        Value::String(iface.protocol_version.clone()),
-    );
-    if let Some(tenant) = &iface.tenant {
-        if !tenant.as_str().is_empty() {
-            obj.insert(
-                "tenant".to_owned(),
-                Value::String(tenant.as_str().to_owned()),
-            );
+fn filter_provider_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        // `url` and `organization` are REQUIRED in `AgentProvider`; keep all non-null fields.
+        if !item.is_null() {
+            out.insert(key.clone(), item.clone());
         }
     }
-    Value::Object(obj)
-}
-
-fn filter_capabilities(caps: &AgentCapabilities) -> Value {
-    let mut obj = Map::new();
-    // Explicit `optional bool` fields are preserved whenever `Some(...)`, including `Some(false)`.
-    if let Some(streaming) = caps.streaming {
-        obj.insert("streaming".to_owned(), Value::Bool(streaming));
-    }
-    if let Some(push) = caps.push_notifications {
-        obj.insert("pushNotifications".to_owned(), Value::Bool(push));
-    }
-    if let Some(extended) = caps.extended_agent_card {
-        obj.insert("extendedAgentCard".to_owned(), Value::Bool(extended));
-    }
-    // Repeated `extensions` is NOT required -> omit when empty.
-    if !caps.extensions.is_empty() {
-        obj.insert(
-            "extensions".to_owned(),
-            Value::Array(caps.extensions.iter().map(filter_extension).collect()),
-        );
-    }
-    Value::Object(obj)
-}
-
-fn filter_extension(ext: &AgentExtension) -> Value {
-    let mut obj = Map::new();
-    if !ext.uri.as_str().is_empty() {
-        obj.insert("uri".to_owned(), Value::String(ext.uri.as_str().to_owned()));
-    }
-    if let Some(desc) = &ext.description {
-        if !desc.is_empty() {
-            obj.insert("description".to_owned(), Value::String(desc.clone()));
-        }
-    }
-    if ext.required {
-        obj.insert("required".to_owned(), Value::Bool(true));
-    }
-    if let Some(params) = &ext.params {
-        let map: Map<String, Value> = params
-            .iter()
-            .map(|(key, val)| (key.clone(), val.clone()))
-            .collect();
-        obj.insert("params".to_owned(), Value::Object(map));
-    }
-    Value::Object(obj)
-}
-
-fn filter_skill(skill: &AgentSkill) -> Result<Value, A2aError> {
-    let mut obj = Map::new();
-    obj.insert("id".to_owned(), Value::String(skill.id.clone()));
-    obj.insert("name".to_owned(), Value::String(skill.name.clone()));
-    obj.insert(
-        "description".to_owned(),
-        Value::String(skill.description.clone()),
-    );
-    obj.insert(
-        "tags".to_owned(),
-        Value::Array(skill.tags.iter().cloned().map(Value::String).collect()),
-    );
-    if !skill.examples.is_empty() {
-        obj.insert(
-            "examples".to_owned(),
-            Value::Array(skill.examples.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    if !skill.input_modes.is_empty() {
-        obj.insert(
-            "inputModes".to_owned(),
-            Value::Array(
-                skill
-                    .input_modes
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-    }
-    if !skill.output_modes.is_empty() {
-        obj.insert(
-            "outputModes".to_owned(),
-            Value::Array(
-                skill
-                    .output_modes
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-    }
-    if !skill.security_requirements.is_empty() {
-        let val = serde_json::to_value(&skill.security_requirements).map_err(|err| {
-            A2aError::canonicalization(format!(
-                "failed serializing skill securityRequirements: {err}"
-            ))
-        })?;
-        obj.insert("securityRequirements".to_owned(), val);
-    }
-    Ok(Value::Object(obj))
+    Value::Object(out)
 }
 
 fn filter_capabilities_json(val: &Value) -> Value {
@@ -379,7 +197,7 @@ fn filter_interfaces_json(val: &Value) -> Value {
             };
             let mut out = Map::new();
             for (key, item) in obj {
-                if key == "tenant" && item.as_str().is_some_and(str::is_empty) {
+                if key == "tenant" && (item.is_null() || item.as_str().is_some_and(str::is_empty)) {
                     continue;
                 }
                 if !item.is_null() {
@@ -408,9 +226,17 @@ fn filter_skills_json(val: &Value) -> Value {
                     "id" | "name" | "description" | "tags" => {
                         out.insert(key.clone(), item.clone());
                     }
-                    "examples" | "inputModes" | "outputModes" | "securityRequirements" => {
+                    "examples" | "inputModes" | "outputModes" => {
                         if !is_default_non_required(item) {
                             out.insert(key.clone(), item.clone());
+                        }
+                    }
+                    "securityRequirements" => {
+                        if !item.is_null() {
+                            let filtered_reqs = filter_security_requirements_json(item);
+                            if !is_default_non_required(&filtered_reqs) {
+                                out.insert(key.clone(), filtered_reqs);
+                            }
                         }
                     }
                     _ => {
@@ -424,6 +250,183 @@ fn filter_skills_json(val: &Value) -> Value {
         })
         .collect();
     Value::Array(filtered)
+}
+
+fn filter_security_requirements_json(val: &Value) -> Value {
+    let Some(arr) = val.as_array() else {
+        return val.clone();
+    };
+    let filtered = arr
+        .iter()
+        .map(|entry| {
+            let Some(obj) = entry.as_object() else {
+                return entry.clone();
+            };
+            let mut out = Map::new();
+            for (key, item) in obj {
+                if key == "schemes" {
+                    if let Some(schemes_obj) = item.as_object() {
+                        if !schemes_obj.is_empty() {
+                            let mut filtered_schemes = Map::new();
+                            for (scheme_name, string_list_val) in schemes_obj {
+                                filtered_schemes.insert(
+                                    scheme_name.clone(),
+                                    filter_string_list_json(string_list_val),
+                                );
+                            }
+                            out.insert(key.clone(), Value::Object(filtered_schemes));
+                        }
+                    }
+                } else if !item.is_null() {
+                    out.insert(key.clone(), item.clone());
+                }
+            }
+            Value::Object(out)
+        })
+        .collect();
+    Value::Array(filtered)
+}
+
+fn filter_string_list_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        if key == "list" {
+            // `StringList.list` is NOT required in proto3: omit empty array `[]`.
+            if !is_default_non_required(item) {
+                out.insert(key.clone(), item.clone());
+            }
+        } else if !item.is_null() {
+            out.insert(key.clone(), item.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn filter_security_schemes_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (scheme_name, scheme_val) in obj {
+        if !scheme_val.is_null() {
+            out.insert(scheme_name.clone(), filter_security_scheme_json(scheme_val));
+        }
+    }
+    Value::Object(out)
+}
+
+fn filter_security_scheme_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        if item.is_null() {
+            continue;
+        }
+        let filtered = match key.as_str() {
+            "apiKeySecurityScheme" => {
+                filter_object_fields(item, &["location", "name"], &["description"])
+            }
+            "httpAuthSecurityScheme" => {
+                filter_object_fields(item, &["scheme"], &["description", "bearerFormat"])
+            }
+            "oauth2SecurityScheme" => filter_oauth2_scheme_json(item),
+            "openIdConnectSecurityScheme" => {
+                filter_object_fields(item, &["openIdConnectUrl"], &["description"])
+            }
+            "mtlsSecurityScheme" => filter_object_fields(item, &[], &["description"]),
+            _ => item.clone(),
+        };
+        out.insert(key.clone(), filtered);
+    }
+    Value::Object(out)
+}
+
+fn filter_oauth2_scheme_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        match key.as_str() {
+            "flows" => {
+                if !item.is_null() {
+                    out.insert(key.clone(), filter_oauth_flows_json(item));
+                }
+            }
+            "description" | "oauth2MetadataUrl" => {
+                if !is_default_non_required(item) {
+                    out.insert(key.clone(), item.clone());
+                }
+            }
+            _ => {
+                if !item.is_null() {
+                    out.insert(key.clone(), item.clone());
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn filter_oauth_flows_json(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        if item.is_null() {
+            continue;
+        }
+        let filtered = match key.as_str() {
+            "authorizationCode" => filter_object_fields(
+                item,
+                &["authorizationUrl", "tokenUrl", "scopes"],
+                &["refreshUrl", "pkceRequired"],
+            ),
+            "clientCredentials" => {
+                filter_object_fields(item, &["tokenUrl", "scopes"], &["refreshUrl"])
+            }
+            "deviceCode" => filter_object_fields(
+                item,
+                &["deviceAuthorizationUrl", "tokenUrl", "scopes"],
+                &["refreshUrl"],
+            ),
+            "implicit" => {
+                filter_object_fields(item, &[], &["authorizationUrl", "refreshUrl", "scopes"])
+            }
+            "password" => filter_object_fields(item, &[], &["tokenUrl", "refreshUrl", "scopes"]),
+            _ => item.clone(),
+        };
+        out.insert(key.clone(), filtered);
+    }
+    Value::Object(out)
+}
+
+fn filter_object_fields(val: &Value, required_fields: &[&str], omittable_fields: &[&str]) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::new();
+    for (key, item) in obj {
+        let key_str = key.as_str();
+        if required_fields.contains(&key_str) {
+            if !item.is_null() {
+                out.insert(key.clone(), item.clone());
+            }
+        } else if omittable_fields.contains(&key_str) {
+            if !is_default_non_required(item) {
+                out.insert(key.clone(), item.clone());
+            }
+        } else if !item.is_null() {
+            out.insert(key.clone(), item.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 fn is_default_non_required(val: &Value) -> bool {
@@ -530,6 +533,10 @@ const fn hex_nibble(nibble: u32) -> char {
 }
 
 /// Format an IEEE-754 double according to RFC 8785 Section 3.2.2.3 (ECMAScript `Number::toString`).
+///
+/// Uses `serde_json` (`ryu`) to compute the exact shortest round-tripping decimal significand with
+/// IEEE-754 round-to-even tie-breaking (avoiding Rust `flt2dec` half-up rounding on exact midpoint
+/// ties such as `1125899906842624.25`), then applies the ECMAScript 262 §7.1.12.1 notation rules.
 pub fn format_es6_f64(value: f64) -> Result<String, A2aError> {
     if !value.is_finite() {
         return Err(A2aError::canonicalization(
@@ -547,19 +554,13 @@ pub fn format_es6_f64(value: f64) -> Result<String, A2aError> {
         value
     };
 
-    // Rust's `{:e}` computes the exact shortest round-tripping decimal representation with
-    // IEEE-754 round-to-even tie-breaking, identical to ECMAScript 262 §7.1.12.1.
-    let scientific = format!("{positive:e}");
-    let Some((mantissa, exp_str)) = scientific.split_once('e') else {
-        return Err(A2aError::canonicalization(
-            "unexpected float scientific format",
-        ));
-    };
-    let exponent: i32 = exp_str.parse().map_err(|_err| {
-        A2aError::canonicalization("failed parsing scientific exponent for RFC 8785")
+    // `serde_json::to_string` formats `f64` via `ryu`, which guarantees exact shortest round-trip
+    // decimal digits with round-to-even tie-breaking matching ECMAScript 262 §7.1.12.1.
+    let ryu_str = serde_json::to_string(&positive).map_err(|_err| {
+        A2aError::canonicalization("failed formatting finite f64 via Ryu for RFC 8785")
     })?;
+    let (digits, exponent) = parse_decimal_significand_and_exponent(&ryu_str)?;
 
-    let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
     let digit_count = digits.len();
     let digit_count_i32 = i32::try_from(digit_count)
         .map_err(|_err| A2aError::canonicalization("digit count overflow"))?;
@@ -612,6 +613,45 @@ pub fn format_es6_f64(value: f64) -> Result<String, A2aError> {
     }
 
     Ok(output)
+}
+
+fn parse_decimal_significand_and_exponent(raw: &str) -> Result<(String, i32), A2aError> {
+    let (mantissa, base_exp) = match raw.split_once(['e', 'E']) {
+        Some((man, exp_str)) => {
+            let parsed_exp: i32 = exp_str.parse().map_err(|_err| {
+                A2aError::canonicalization("failed parsing Ryu exponent for RFC 8785")
+            })?;
+            (man, parsed_exp)
+        }
+        None => (raw, 0_i32),
+    };
+
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_p, frac_p)) => (int_p, frac_p),
+        None => (mantissa, ""),
+    };
+
+    let int_len = i32::try_from(int_part.len())
+        .map_err(|_err| A2aError::canonicalization("integer digit length overflow"))?;
+    let mut combined = String::with_capacity(int_part.len().saturating_add(frac_part.len()));
+    combined.push_str(int_part);
+    combined.push_str(frac_part);
+
+    let leading_zeros = combined.bytes().take_while(|byte| *byte == b'0').count();
+    let leading_zeros_i32 = i32::try_from(leading_zeros)
+        .map_err(|_err| A2aError::canonicalization("leading zero count overflow"))?;
+    let trimmed = combined.trim_start_matches('0').trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Ok(("0".to_owned(), 0));
+    }
+
+    let exponent = base_exp
+        .checked_add(int_len)
+        .and_then(|val| val.checked_sub(leading_zeros_i32))
+        .and_then(|val| val.checked_sub(1))
+        .ok_or_else(|| A2aError::canonicalization("exponent calculation overflow"))?;
+
+    Ok((trimmed.to_owned(), exponent))
 }
 
 fn write_canonical_number(num: &serde_json::Number, output: &mut String) -> Result<(), A2aError> {

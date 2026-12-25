@@ -2,31 +2,35 @@
 //! capability-mediated access to external A2A agents across all 13 operations with fail-closed
 //! SSRF protection and secret redaction.
 
+mod helpers;
+
 use std::fmt;
 
 use async_trait::async_trait;
+use helpers::{
+    A2aToolInput, build_list_tasks_request, build_send_request, parse_binding_arg,
+    required_config_id, required_task_id, scrub_tool_details_json, to_json_value, truncate_utf8,
+    url_to_network_protocol,
+};
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, NetworkProtocol,
+    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode,
     RedirectPolicy as ContractRedirectPolicy, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
-use serde::Deserialize;
 
 use crate::{
     client::{
-        A2aClient, A2aClientConfig, ProtocolBinding, SelectedInterface,
+        A2aClient, A2aClientConfig, SelectedInterface,
         discovery::{CardVerificationConfig, CardVerificationMode, fetch_jwks},
     },
     compat::{ProtocolVersion, parse_agent_card_any_version},
     error::A2aError,
     model::{
-        AuthenticationInfo, CancelTaskRequest, ContextId, DeleteTaskPushNotificationConfigRequest,
+        AuthenticationInfo, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
         GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
-        ListTaskPushNotificationConfigsRequest, ListTasksRequest, Message, MetadataMap, Part,
-        PushConfigId, Role, SecretString, SendMessageConfiguration, SendMessageRequest,
-        SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TaskState, TenantId, Timestamp,
-        ids::redact_url_for_debug, redact_secrets_in_text,
+        ListTaskPushNotificationConfigsRequest, PushConfigId, SecretString, SubscribeToTaskRequest,
+        TaskPushNotificationConfig, TenantId, ids::redact_url_for_debug, redact_secrets_in_text,
     },
     net_policy::{RedirectMode, UrlPurpose, canonical_origin},
     signing::{Jwks, KeyStore, VerificationMode, VerificationPolicy, verify_agent_card_json},
@@ -70,7 +74,16 @@ impl A2aClientTool {
     }
 
     /// Construct an [`A2aClientTool`] from a custom [`A2aClientConfig`].
+    ///
+    /// Fails closed if `config.redirect_mode` uses [`RedirectMode::PolicyChecked`], because OMS
+    /// Slot 3 [`ContractRedirectPolicy`] cannot represent unbounded cross-origin redirects.
     pub fn new(config: A2aClientConfig) -> Result<Self, A2aError> {
+        if matches!(config.redirect_mode, RedirectMode::PolicyChecked { .. }) {
+            return Err(A2aError::invalid_field(
+                "redirectMode",
+                "A2aClientTool does not allow RedirectMode::PolicyChecked under OMS Slot 3 capability mediation; use DenyAll or SameOriginOnly",
+            ));
+        }
         let client = A2aClient::new(config)?;
         Ok(Self {
             client,
@@ -98,14 +111,21 @@ impl A2aClientTool {
 
     fn contract_redirect_policy(&self) -> ContractRedirectPolicy {
         match self.client.config().redirect_mode {
-            RedirectMode::DenyAll => ContractRedirectPolicy::DenyAll,
-            RedirectMode::SameOriginOnly { .. } | RedirectMode::PolicyChecked { .. } => {
-                ContractRedirectPolicy::SameOriginOnly
+            RedirectMode::SameOriginOnly { .. } => ContractRedirectPolicy::SameOriginOnly,
+            RedirectMode::DenyAll | RedirectMode::PolicyChecked { .. } => {
+                ContractRedirectPolicy::DenyAll
             }
         }
     }
 
     async fn resolve_interface(&self, input: &A2aToolInput) -> Result<SelectedInterface, A2aError> {
+        let primary_url = self
+            .client
+            .config()
+            .net_policy
+            .validate_url_syntax(&input.url, UrlPurpose::A2aEndpoint)?;
+        let declared_origin = canonical_origin(&primary_url);
+
         let tenant = match input.tenant.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(TenantId::new(raw.trim())?),
             _ => None,
@@ -130,7 +150,24 @@ impl A2aClientTool {
             });
         }
         let card = self.client.discover(&input.url).await?;
-        let mut iface = self.client.select_interface(&card)?;
+        let candidates = self.client.candidate_interfaces(&card)?;
+        // Enforce OMS Slot 3 capability mediation: only select a discovered interface whose
+        // canonical origin matches the `NetworkConnect` origin declared for `input.url`.
+        let mut iface = candidates
+            .into_iter()
+            .find(|cand| {
+                self.client
+                    .config()
+                    .net_policy
+                    .validate_url_syntax(&cand.url, UrlPurpose::A2aEndpoint)
+                    .is_ok_and(|parsed| canonical_origin(&parsed) == declared_origin)
+            })
+            .ok_or_else(|| A2aError::PermissionDenied {
+                message: format!(
+                    "discovered AgentCard contains no compatible interface matching declared capability origin `{declared_origin}`"
+                ),
+                required_scope: None,
+            })?;
         if tenant.is_some() {
             iface.tenant = tenant;
         }
@@ -142,6 +179,12 @@ impl A2aClientTool {
         input: A2aToolInput,
         ctx: &ToolExecutionContext,
     ) -> Result<serde_json::Value, A2aError> {
+        if input.allow_jku_fetch == Some(true) {
+            return Err(A2aError::PermissionDenied {
+                message: "model-controlled `allowJkuFetch` is disabled; configure pinned `allowed_jku_origins` on A2aClientConfig or pass an explicit `jwksUrl`".to_owned(),
+                required_scope: None,
+            });
+        }
         match input.operation.as_str() {
             "discover" => {
                 let res = self
@@ -314,6 +357,15 @@ impl A2aClientTool {
         &self,
         input: &A2aToolInput,
     ) -> Result<serde_json::Value, A2aError> {
+        // Model-supplied `allowJkuFetch` is unconditionally rejected so untrusted LLM prompts
+        // cannot trigger unpinned remote JWKS fetches or undeclared outbound origins.
+        if input.allow_jku_fetch == Some(true) {
+            return Err(A2aError::PermissionDenied {
+                message: "model-controlled `allowJkuFetch` is disabled; configure pinned `allowed_jku_origins` on A2aClientConfig or pass an explicit `jwksUrl`".to_owned(),
+                required_scope: None,
+            });
+        }
+
         let mut key_store = self.client.config().card_verification.trusted_keys.clone();
         if let Some(jwks_json) = &input.jwks_json {
             let jwks = Jwks::from_json(jwks_json)?;
@@ -321,7 +373,8 @@ impl A2aClientTool {
             for jwk in &jwks.keys {
                 if let Some(kid) = &jwk.kid {
                     if let Some(entry) = parsed_store.get(kid) {
-                        key_store.insert(entry.clone());
+                        // Never overwrite pinned or revoked host keys.
+                        let _inserted = key_store.insert_if_absent(entry.clone());
                     }
                 }
             }
@@ -332,7 +385,8 @@ impl A2aClientTool {
             for jwk in &jwks.keys {
                 if let Some(kid) = &jwk.kid {
                     if let Some(entry) = parsed_store.get(kid) {
-                        key_store.insert(entry.clone());
+                        // Never overwrite pinned or revoked host keys.
+                        let _inserted = key_store.insert_if_absent(entry.clone());
                     }
                 }
             }
@@ -368,11 +422,39 @@ impl A2aClientTool {
         }
 
         let mut cfg = self.client.config().clone();
+        // Restrict any host-configured `jku` fetch to explicitly declared invocation origins.
+        let declared_origin = canonical_origin(
+            &cfg.net_policy
+                .validate_url_syntax(&input.url, UrlPurpose::A2aEndpoint)?,
+        );
+        let declared_jwks_origin = input
+            .jwks_url
+            .as_deref()
+            .map(|url| {
+                cfg.net_policy
+                    .validate_url_syntax(url, UrlPurpose::Jwks)
+                    .map(|parsed| canonical_origin(&parsed))
+            })
+            .transpose()?;
+        let allowed_jku_origins: Vec<String> = cfg
+            .card_verification
+            .allowed_jku_origins
+            .iter()
+            .filter(|origin| {
+                let norm =
+                    url::Url::parse(origin).map_or_default(|parsed| canonical_origin(&parsed));
+                norm == declared_origin || declared_jwks_origin.as_deref() == Some(norm.as_str())
+            })
+            .cloned()
+            .collect();
+        let allow_jku_fetch =
+            cfg.card_verification.allow_jku_fetch && !allowed_jku_origins.is_empty();
         cfg.card_verification = CardVerificationConfig {
             mode: CardVerificationMode::Required,
             trusted_keys: key_store,
             policy,
-            allow_jku_fetch: input.allow_jku_fetch.unwrap_or(false),
+            allow_jku_fetch,
+            allowed_jku_origins,
         };
         let temp_client = A2aClient::new(cfg)?;
         let res = temp_client.discover_with_metadata(&input.url, true).await?;
@@ -422,65 +504,6 @@ impl A2aClientTool {
             "cancelled": false,
         }))
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct A2aToolInput {
-    operation: String,
-    url: String,
-    #[serde(default)]
-    binding: Option<String>,
-    #[serde(default)]
-    protocol_version: Option<String>,
-    #[serde(default)]
-    tenant: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    data: Option<serde_json::Value>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    context_id: Option<String>,
-    #[serde(default)]
-    return_immediately: Option<bool>,
-    #[serde(default)]
-    history_length: Option<i32>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    page_size: Option<i32>,
-    #[serde(default)]
-    page_token: Option<String>,
-    #[serde(default)]
-    status_timestamp_after: Option<String>,
-    #[serde(default)]
-    include_artifacts: Option<bool>,
-    #[serde(default)]
-    config_id: Option<String>,
-    #[serde(default)]
-    webhook_url: Option<String>,
-    #[serde(default)]
-    webhook_token: Option<String>,
-    #[serde(default)]
-    webhook_auth_scheme: Option<String>,
-    #[serde(default)]
-    webhook_auth_credentials: Option<String>,
-    #[serde(default)]
-    metadata: Option<MetadataMap>,
-    #[serde(default)]
-    force_refresh: Option<bool>,
-    #[serde(default)]
-    card_json: Option<String>,
-    #[serde(default)]
-    jwks_json: Option<String>,
-    #[serde(default)]
-    jwks_url: Option<String>,
-    #[serde(default)]
-    verify_mode: Option<String>,
-    #[serde(default)]
-    allow_jku_fetch: Option<bool>,
 }
 
 #[async_trait]
@@ -535,8 +558,7 @@ impl Tool for A2aClientTool {
                     "cardJson": { "type": "string" },
                     "jwksJson": { "type": "string" },
                     "jwksUrl": { "type": "string" },
-                    "verifyMode": { "type": "string", "enum": ["any", "all"] },
-                    "allowJkuFetch": { "type": "boolean" }
+                    "verifyMode": { "type": "string", "enum": ["any", "all"] }
                 },
                 "required": ["operation", "url"]
             }),
@@ -556,6 +578,11 @@ impl Tool for A2aClientTool {
         let input: A2aToolInput = serde_json::from_value(arguments.clone()).map_err(|err| {
             SdkError::InvalidArgument(format!("invalid a2a tool arguments: {err}"))
         })?;
+        if input.allow_jku_fetch == Some(true) {
+            return Err(SdkError::CapabilityDenied(
+                "model-controlled `allowJkuFetch` is forbidden".to_owned(),
+            ));
+        }
         let policy = &self.client.config().net_policy;
         let redirect_policy = self.contract_redirect_policy();
         let mut caps = Vec::new();
@@ -563,21 +590,50 @@ impl Tool for A2aClientTool {
         let primary_url = policy
             .validate_url_syntax(&input.url, UrlPurpose::A2aEndpoint)
             .map_err(|err| SdkError::CapabilityDenied(err.public_message()))?;
+        let primary_origin = canonical_origin(&primary_url);
         caps.push(CapabilitySpec::NetworkConnect {
-            origin: canonical_origin(&primary_url),
+            origin: primary_origin.clone(),
             protocol: url_to_network_protocol(&primary_url),
-            redirect_policy: redirect_policy.clone(),
+            redirect_policy,
         });
 
+        let mut declared_origins = vec![primary_origin];
         if let Some(jwks_url) = &input.jwks_url {
             let parsed_jwks = policy
                 .validate_url_syntax(jwks_url, UrlPurpose::Jwks)
                 .map_err(|err| SdkError::CapabilityDenied(err.public_message()))?;
-            caps.push(CapabilitySpec::NetworkConnect {
-                origin: canonical_origin(&parsed_jwks),
-                protocol: url_to_network_protocol(&parsed_jwks),
-                redirect_policy: ContractRedirectPolicy::DenyAll,
-            });
+            let jwks_origin = canonical_origin(&parsed_jwks);
+            if !declared_origins.contains(&jwks_origin) {
+                declared_origins.push(jwks_origin.clone());
+                caps.push(CapabilitySpec::NetworkConnect {
+                    origin: jwks_origin,
+                    protocol: url_to_network_protocol(&parsed_jwks),
+                    redirect_policy: ContractRedirectPolicy::DenyAll,
+                });
+            }
+        }
+
+        // Also declare any host-pinned `allowed_jku_origins` whenever card discovery may run
+        // (`discover`, `verify_card`, or any operation relying on discovery because `binding` is
+        // omitted) and host-level `allow_jku_fetch` is enabled.
+        if self.client.config().card_verification.allow_jku_fetch
+            && (matches!(input.operation.as_str(), "discover" | "verify_card")
+                || input.binding.is_none())
+        {
+            for raw_origin in &self.client.config().card_verification.allowed_jku_origins {
+                let parsed_jku = policy
+                    .validate_url_syntax(raw_origin, UrlPurpose::Jwks)
+                    .map_err(|err| SdkError::CapabilityDenied(err.public_message()))?;
+                let origin = canonical_origin(&parsed_jku);
+                if !declared_origins.contains(&origin) {
+                    declared_origins.push(origin.clone());
+                    caps.push(CapabilitySpec::NetworkConnect {
+                        origin,
+                        protocol: url_to_network_protocol(&parsed_jku),
+                        redirect_policy: ContractRedirectPolicy::DenyAll,
+                    });
+                }
+            }
         }
 
         if input.operation == "push_config_create" {
@@ -627,19 +683,46 @@ impl Tool for A2aClientTool {
             .await?;
 
         match self.execute_operation(input, &ctx).await {
-            Ok(details) => {
+            Ok(mut details) => {
+                scrub_tool_details_json(&mut details, &secret_refs);
                 let rendered = serde_json::to_string_pretty(&details).unwrap_or_default();
                 let scrubbed = redact_secrets_in_text(&rendered, &secret_refs);
                 let bounded_text = truncate_utf8(&scrubbed, self.max_output_bytes);
+                let compact_len =
+                    serde_json::to_vec(&details).map_or(usize::MAX, |bytes| bytes.len());
+                let bounded_details = if compact_len > self.max_output_bytes {
+                    let preview_budget = self.max_output_bytes.saturating_sub(128) / 2;
+                    let preview = truncate_utf8(&scrubbed, preview_budget);
+                    let candidate = serde_json::json!({
+                        "truncated": true,
+                        "maxOutputBytes": self.max_output_bytes,
+                        "preview": preview,
+                    });
+                    if serde_json::to_vec(&candidate)
+                        .is_ok_and(|bytes| bytes.len() <= self.max_output_bytes)
+                    {
+                        candidate
+                    } else {
+                        serde_json::json!({
+                            "truncated": true,
+                            "maxOutputBytes": self.max_output_bytes,
+                        })
+                    }
+                } else {
+                    details
+                };
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text: bounded_text }],
-                    details_json: details,
+                    details_json: bounded_details,
                     is_error: false,
                     artifacts: Vec::new(),
                 })
             }
             Err(err) => {
-                let safe_msg = redact_secrets_in_text(&err.public_message(), &secret_refs);
+                let safe_msg = truncate_utf8(
+                    &redact_secrets_in_text(&err.public_message(), &secret_refs),
+                    self.max_output_bytes,
+                );
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
                         text: safe_msg.clone(),
@@ -654,164 +737,4 @@ impl Tool for A2aClientTool {
             }
         }
     }
-}
-
-fn build_send_request(input: &A2aToolInput) -> Result<SendMessageRequest, A2aError> {
-    let mut parts = Vec::new();
-    if let Some(text) = &input.text {
-        parts.push(Part::text(text.clone()));
-    }
-    if let Some(data) = &input.data {
-        parts.push(Part::data(data.clone()).with_media_type("application/json"));
-    }
-    if parts.is_empty() {
-        return Err(A2aError::invalid_field(
-            "text",
-            "send/stream requires at least one of `text` or `data`",
-        ));
-    }
-
-    let task_id = input
-        .task_id
-        .as_deref()
-        .filter(|val| !val.is_empty())
-        .map(TaskId::new)
-        .transpose()?;
-    let context_id = input
-        .context_id
-        .as_deref()
-        .filter(|val| !val.is_empty())
-        .map(ContextId::new)
-        .transpose()?;
-    let tenant = input
-        .tenant
-        .as_deref()
-        .filter(|val| !val.is_empty())
-        .map(TenantId::new)
-        .transpose()?;
-
-    let mut msg = Message {
-        message_id: crate::model::MessageId::generate(),
-        context_id,
-        task_id,
-        role: Role::User,
-        parts,
-        metadata: input.metadata.clone(),
-        extensions: Vec::new(),
-        reference_task_ids: Vec::new(),
-    };
-    if msg.metadata.as_ref().is_some_and(MetadataMap::is_empty) {
-        msg.metadata = None;
-    }
-
-    let configuration = if input.return_immediately.is_some() || input.history_length.is_some() {
-        Some(SendMessageConfiguration {
-            accepted_output_modes: Vec::new(),
-            task_push_notification_config: None,
-            history_length: input.history_length,
-            return_immediately: input.return_immediately.unwrap_or(false),
-        })
-    } else {
-        None
-    };
-
-    Ok(SendMessageRequest {
-        tenant,
-        message: msg,
-        configuration,
-        metadata: None,
-    })
-}
-
-fn build_list_tasks_request(
-    input: &A2aToolInput,
-    tenant: Option<TenantId>,
-) -> Result<ListTasksRequest, A2aError> {
-    let context_id = input
-        .context_id
-        .as_deref()
-        .filter(|val| !val.is_empty())
-        .map(ContextId::new)
-        .transpose()?;
-    let status = match input.status.as_deref() {
-        Some(raw) if !raw.is_empty() => Some(TaskState::from_proto_name(raw).ok_or_else(|| {
-            A2aError::invalid_field("status", format!("invalid TaskState `{raw}`"))
-        })?),
-        _ => None,
-    };
-    let status_timestamp_after = input
-        .status_timestamp_after
-        .as_deref()
-        .filter(|val| !val.is_empty())
-        .map(Timestamp::parse_iso8601_utc)
-        .transpose()?;
-    Ok(ListTasksRequest {
-        tenant,
-        context_id,
-        status,
-        page_size: input.page_size,
-        page_token: input.page_token.clone(),
-        history_length: input.history_length,
-        status_timestamp_after,
-        include_artifacts: input.include_artifacts,
-    })
-}
-
-fn required_task_id(input: &A2aToolInput) -> Result<TaskId, A2aError> {
-    let raw = input
-        .task_id
-        .as_deref()
-        .filter(|val| !val.trim().is_empty())
-        .ok_or_else(|| {
-            A2aError::invalid_field("taskId", "taskId is required for this operation")
-        })?;
-    Ok(TaskId::new(raw.trim())?)
-}
-
-fn required_config_id(input: &A2aToolInput) -> Result<PushConfigId, A2aError> {
-    let raw = input
-        .config_id
-        .as_deref()
-        .filter(|val| !val.trim().is_empty())
-        .ok_or_else(|| {
-            A2aError::invalid_field("configId", "configId is required for this operation")
-        })?;
-    Ok(PushConfigId::new(raw.trim())?)
-}
-
-fn parse_binding_arg(raw: &str) -> Result<ProtocolBinding, A2aError> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "JSONRPC" | "JSON-RPC" => Ok(ProtocolBinding::JsonRpc),
-        "HTTP+JSON" | "REST" => Ok(ProtocolBinding::HttpJson),
-        "GRPC" => Ok(ProtocolBinding::Grpc),
-        other => Err(A2aError::invalid_field(
-            "binding",
-            format!("unsupported binding `{other}` (expected JSONRPC, HTTP+JSON, or GRPC)"),
-        )),
-    }
-}
-
-fn url_to_network_protocol(url: &url::Url) -> NetworkProtocol {
-    if url.scheme() == "https" {
-        NetworkProtocol::Https
-    } else {
-        NetworkProtocol::Http
-    }
-}
-
-fn to_json_value<T: serde::Serialize>(val: &T) -> Result<serde_json::Value, A2aError> {
-    serde_json::to_value(val)
-        .map_err(|err| A2aError::codec(format!("failed serializing tool result JSON: {err}")))
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    let prefix = input.get(..end).unwrap_or("");
-    format!("{prefix}\n...<truncated>")
 }

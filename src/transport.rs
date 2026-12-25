@@ -47,11 +47,21 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum gRPC message frame size accepted on the wire (16 MiB).
 pub const MAX_GRPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum client HTTP/1.1 read buffer / header section size (64 KiB).
+const CLIENT_HTTP1_MAX_BUF_BYTES: usize = 64 * 1024;
+
+/// Maximum client HTTP/2 header list size (64 KiB).
+const CLIENT_HTTP2_MAX_HEADER_LIST_BYTES: u32 = 64 * 1024;
+
+/// Maximum client HTTP/2 frame payload size (16 KiB).
+const CLIENT_HTTP2_MAX_FRAME_BYTES: u32 = 16 * 1024;
+
 /// Headers stripped automatically on any cross-origin redirect to prevent credential leakage.
 const CROSS_ORIGIN_STRIPPED_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "cookie",
+    "host",
     "x-api-key",
     "x-a2a-notification-token",
 ];
@@ -214,19 +224,29 @@ impl PinnedHttpClient {
 
         let scrub = |msg: String| scrub_error_message(&msg, req.secrets_to_scrub);
 
-        let mut current = self
-            .net_policy
-            .validate_and_resolve(req.url, req.purpose)
-            .await
-            .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
+
+        let dns_remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
+        let mut current = tokio::time::timeout(
+            dns_remaining,
+            self.net_policy.validate_and_resolve(req.url, req.purpose),
+        )
+        .await
+        .map_err(|_elapsed| A2aError::Internal {
+            message: scrub(format!(
+                "DNS resolution timed out for `{}`",
+                redact_url_for_debug(req.url)
+            )),
+        })?
+        .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
         let mut method = req.method;
         let mut headers = req.headers;
         let mut body = req.body;
         let mut hops: u8 = 0;
-
-        let deadline = tokio::time::Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(tokio::time::Instant::now);
 
         loop {
             let remaining = deadline
@@ -268,17 +288,28 @@ impl PinnedHttpClient {
                             "redirect Location header is not valid ASCII",
                         )
                     })?;
-                    let (next_endpoint, same_origin) = self
-                        .net_policy
-                        .validate_redirect_target(
+                    let redirect_remaining = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(1));
+                    let (next_endpoint, same_origin) = tokio::time::timeout(
+                        redirect_remaining,
+                        self.net_policy.validate_redirect_target(
                             &current.url,
                             location,
                             req.purpose,
                             redirect_mode,
-                        )
-                        .await
-                        .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
+                        ),
+                    )
+                    .await
+                    .map_err(|_elapsed| A2aError::Internal {
+                        message: scrub(format!(
+                            "redirect DNS resolution timed out from `{}`",
+                            current.redacted_url()
+                        )),
+                    })?
+                    .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
 
+                    headers.remove(header::HOST);
                     if !same_origin {
                         strip_sensitive_headers(&mut headers, req.extra_sensitive_headers);
                     }
@@ -342,14 +373,33 @@ impl PinnedHttpClient {
             .timeout
             .unwrap_or(self.request_timeout)
             .clamp(Duration::from_millis(50), MAX_REQUEST_TIMEOUT);
-        let endpoint = self
-            .net_policy
-            .validate_and_resolve(req.url, req.purpose)
-            .await
-            .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let dns_remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
+        let endpoint = tokio::time::timeout(
+            dns_remaining,
+            self.net_policy.validate_and_resolve(req.url, req.purpose),
+        )
+        .await
+        .map_err(|_elapsed| A2aError::Internal {
+            message: scrub_error_message(
+                &format!(
+                    "streaming DNS resolution timed out for `{}`",
+                    redact_url_for_debug(req.url)
+                ),
+                req.secrets_to_scrub,
+            ),
+        })?
+        .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
 
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
         tokio::time::timeout(
-            timeout,
+            remaining,
             self.execute_single_http(&endpoint, req.method, req.headers, req.body, false),
         )
         .await
@@ -375,14 +425,33 @@ impl PinnedHttpClient {
             .timeout
             .unwrap_or(self.request_timeout)
             .clamp(Duration::from_millis(50), MAX_REQUEST_TIMEOUT);
-        let endpoint = self
-            .net_policy
-            .validate_and_resolve(req.url, req.purpose)
-            .await
-            .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let dns_remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
+        let endpoint = tokio::time::timeout(
+            dns_remaining,
+            self.net_policy.validate_and_resolve(req.url, req.purpose),
+        )
+        .await
+        .map_err(|_elapsed| A2aError::Internal {
+            message: scrub_error_message(
+                &format!(
+                    "gRPC DNS resolution timed out for `{}`",
+                    redact_url_for_debug(req.url)
+                ),
+                req.secrets_to_scrub,
+            ),
+        })?
+        .map_err(|err| scrub_a2a_error(err, req.secrets_to_scrub))?;
 
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
         tokio::time::timeout(
-            timeout,
+            remaining,
             self.execute_single_http(&endpoint, req.method, req.headers, req.body, true),
         )
         .await
@@ -478,7 +547,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(CLIENT_HTTP1_MAX_BUF_BYTES)
+        .handshake(io)
         .await
         .map_err(|err| A2aError::Internal {
             message: format!(
@@ -531,7 +602,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .max_header_list_size(CLIENT_HTTP2_MAX_HEADER_LIST_BYTES)
+        .max_frame_size(CLIENT_HTTP2_MAX_FRAME_BYTES)
+        .handshake(io)
         .await
         .map_err(|err| A2aError::Internal {
             message: format!(
@@ -581,12 +655,12 @@ fn ensure_host_header(
     headers: &mut HeaderMap,
     endpoint: &ValidatedEndpoint,
 ) -> Result<(), A2aError> {
-    if !headers.contains_key(header::HOST) {
-        let host_val = HeaderValue::from_str(&endpoint.host_header_value()).map_err(|err| {
-            A2aError::invalid_field("url", format!("invalid Host header value: {err}"))
-        })?;
-        headers.insert(header::HOST, host_val);
-    }
+    // Always overwrite Host to match the validated target endpoint (prevents stale Host leakage
+    // across redirects or caller overrides).
+    let host_val = HeaderValue::from_str(&endpoint.host_header_value()).map_err(|err| {
+        A2aError::invalid_field("url", format!("invalid Host header value: {err}"))
+    })?;
+    headers.insert(header::HOST, host_val);
     Ok(())
 }
 
@@ -703,31 +777,59 @@ fn strip_sensitive_headers(headers: &mut HeaderMap, extra: &[HeaderName]) {
 
 fn scrub_error_message(msg: &str, secrets: &[&SecretString]) -> String {
     let redacted_secrets = redact_secrets_in_text(msg, secrets);
-    // Also ensure any embedded raw URL query string is scrubbed if present.
-    if redacted_secrets.contains("http://") || redacted_secrets.contains("https://") {
-        redacted_secrets
-            .split_whitespace()
-            .map(|token| {
-                let clean = token.trim_matches(|ch| {
-                    matches!(ch, '`' | '\'' | '"' | '(' | ')' | ',' | ':' | ';')
-                });
-                if clean.starts_with("http://") || clean.starts_with("https://") {
-                    token.replace(clean, &redact_url_for_debug(clean))
-                } else {
-                    token.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+    // Always scrub embedded URLs (query params, credentials, fragments, and opaque `data:`/`blob:`
+    // URIs) even when `secrets` is empty or URLs are wrapped in quotes/parameters.
+    if redacted_secrets.contains("://")
+        || redacted_secrets.contains("data:")
+        || redacted_secrets.contains("blob:")
+    {
+        scrub_embedded_urls(&redacted_secrets)
     } else {
         redacted_secrets
     }
 }
 
-fn scrub_a2a_error(err: A2aError, secrets: &[&SecretString]) -> A2aError {
-    if secrets.is_empty() {
-        return err;
+fn scrub_embedded_urls(input: &str) -> String {
+    const PREFIXES: [&str; 4] = ["https://", "http://", "data:", "blob:"];
+    let mut out = String::with_capacity(input.len());
+    let mut cursor: usize = 0;
+
+    while let Some(rest) = input.get(cursor..) {
+        let mut next_match: Option<usize> = None;
+        for prefix in PREFIXES {
+            if let Some(rel_idx) = rest.find(prefix) {
+                next_match = Some(match next_match {
+                    Some(prev) => prev.min(rel_idx),
+                    None => rel_idx,
+                });
+            }
+        }
+        let Some(rel_start) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        let abs_start = cursor.saturating_add(rel_start);
+        out.push_str(input.get(cursor..abs_start).unwrap_or(""));
+
+        let after_start = input.get(abs_start..).unwrap_or("");
+        let rel_end = after_start
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | '>')
+            })
+            .unwrap_or(after_start.len());
+        let candidate = after_start.get(..rel_end).unwrap_or("");
+        let trimmed = candidate.trim_end_matches([',', ';']);
+        out.push_str(&redact_url_for_debug(trimmed));
+        if trimmed.len() < candidate.len() {
+            out.push_str(candidate.get(trimmed.len()..).unwrap_or(""));
+        }
+        cursor = abs_start.saturating_add(rel_end);
     }
+
+    out
+}
+
+pub(crate) fn scrub_a2a_error(err: A2aError, secrets: &[&SecretString]) -> A2aError {
     match err {
         A2aError::Internal { message } => A2aError::Internal {
             message: scrub_error_message(&message, secrets),
@@ -737,12 +839,105 @@ fn scrub_a2a_error(err: A2aError, secrets: &[&SecretString]) -> A2aError {
             violations,
         } => A2aError::InvalidParams {
             message: scrub_error_message(&message, secrets),
-            violations,
+            violations: violations
+                .into_iter()
+                .map(|violation| crate::error::FieldViolation {
+                    field: scrub_error_message(&violation.field, secrets),
+                    description: scrub_error_message(&violation.description, secrets),
+                })
+                .collect(),
         },
         A2aError::Unauthenticated { message, challenge } => A2aError::Unauthenticated {
             message: scrub_error_message(&message, secrets),
-            challenge,
+            challenge: challenge.map(|ch| scrub_error_message(&ch, secrets)),
+        },
+        A2aError::PermissionDenied {
+            message,
+            required_scope,
+        } => A2aError::PermissionDenied {
+            message: scrub_error_message(&message, secrets),
+            required_scope,
+        },
+        A2aError::JsonParse { message } => A2aError::JsonParse {
+            message: scrub_error_message(&message, secrets),
+        },
+        A2aError::InvalidRequest { message } => A2aError::InvalidRequest {
+            message: scrub_error_message(&message, secrets),
+        },
+        A2aError::InvalidAgentResponse { message } => A2aError::InvalidAgentResponse {
+            message: scrub_error_message(&message, secrets),
+        },
+        A2aError::Signature { message } => A2aError::Signature {
+            message: scrub_error_message(&message, secrets),
+        },
+        A2aError::Codec { message } => A2aError::Codec {
+            message: scrub_error_message(&message, secrets),
+        },
+        A2aError::PayloadTooLarge {
+            message,
+            limit_bytes,
+        } => A2aError::PayloadTooLarge {
+            message: scrub_error_message(&message, secrets),
+            limit_bytes,
+        },
+        A2aError::RateLimited {
+            message,
+            retry_after_secs,
+        } => A2aError::RateLimited {
+            message: scrub_error_message(&message, secrets),
+            retry_after_secs,
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_a2a_error;
+    use crate::{
+        error::{A2aError, FieldViolation},
+        model::SecretString,
+    };
+
+    #[test]
+    fn scrub_a2a_error_redacts_urls_violations_and_challenges_even_with_empty_secrets() {
+        let err_with_violations = A2aError::InvalidParams {
+            message: "bad url https://api.example.com/v1?api_key=leak123".to_owned(),
+            violations: vec![FieldViolation::new(
+                "webhook",
+                "rejected https://hook.example.com/cb?token=secret-query-tok and data:text/plain;base64,U0VDUkVU",
+            )],
+        };
+        let scrubbed = scrub_a2a_error(err_with_violations, &[]);
+        assert!(matches!(
+            scrubbed,
+            A2aError::InvalidParams {
+                ref message,
+                ref violations,
+            } if !message.contains("leak123")
+                && violations.first().is_some_and(|violation| {
+                    !violation.description.contains("secret-query-tok")
+                        && !violation.description.contains("U0VDUkVU")
+                })
+        ));
+
+        let ch_secret = SecretString::new("challenge-secret-xyz");
+        let unauth_err = A2aError::Unauthenticated {
+            message: "auth failed for challenge-secret-xyz".to_owned(),
+            challenge: Some(
+                "Bearer realm=\"https://idp.example.com/?k=leak\", error=\"challenge-secret-xyz\""
+                    .to_owned(),
+            ),
+        };
+        let scrubbed_unauth = scrub_a2a_error(unauth_err, &[&ch_secret]);
+        assert!(matches!(
+            scrubbed_unauth,
+            A2aError::Unauthenticated {
+                ref message,
+                challenge: Some(ref ch),
+            } if !message.contains("challenge-secret-xyz")
+                && !ch.contains("challenge-secret-xyz")
+                && !ch.contains("k=leak")
+        ));
     }
 }

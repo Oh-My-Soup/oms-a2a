@@ -4,7 +4,7 @@
 
 pub mod server_cmd;
 
-use std::{io::Write, path::PathBuf};
+use std::{fmt, io::Write, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 pub use server_cmd::{BridgeArgs, ServeArgs};
@@ -67,8 +67,12 @@ impl From<CliBinding> for ProtocolBinding {
     }
 }
 
+/// Maximum UTF-8 text file size read by the CLI (4 MiB; prevents unbounded OOM on large files
+/// or special devices).
+pub const MAX_CLI_TEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Global authentication, TLS, version, and network policy flags for client subcommands.
-#[derive(Debug, Clone, Default, Args)]
+#[derive(Clone, Default, Args)]
 pub struct GlobalClientArgs {
     /// Explicit protocol binding override (defaults to Agent Card preference order).
     #[arg(long, global = true)]
@@ -128,6 +132,34 @@ pub struct GlobalClientArgs {
     pub allow_insecure_loopback: bool,
 }
 
+impl fmt::Debug for GlobalClientArgs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GlobalClientArgs")
+            .field("binding", &self.binding)
+            .field("protocol_version", &self.protocol_version)
+            .field("tenant", &self.tenant)
+            .field("extensions", &self.extensions)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "<REDACTED>"))
+            .field("api_key_name", &self.api_key_name)
+            .field("api_key_location", &self.api_key_location)
+            .field("basic_user", &self.basic_user)
+            .field(
+                "basic_pass",
+                &self.basic_pass.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("ca_cert", &self.ca_cert)
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
+            .finish()
+    }
+}
+
 /// Top-level `oms-a2a` CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
@@ -139,9 +171,13 @@ pub enum CliCommand {
         /// Optional JWKS file path to strictly verify JWS signatures on the discovered card.
         #[arg(long)]
         jwks_file: Option<PathBuf>,
-        /// Allow fetching JWKS from protected header `jku` URLs (SSRF-checked).
+        /// Allow fetching JWKS from protected header `jku` URLs pinned to `--allowed-jku-origin`.
         #[arg(long, default_value_t = false)]
         allow_jku_fetch: bool,
+        /// Explicit trusted `scheme://host[:port]` origins allowed for remote `jku` fetches
+        /// (repeatable; required when `--allow-jku-fetch` is set).
+        #[arg(long = "allowed-jku-origin")]
+        allowed_jku_origins: Vec<String>,
     },
     /// Verify JWS signatures on a local or remote Agent Card.
     VerifyCard {
@@ -157,9 +193,13 @@ pub enum CliCommand {
         /// Remote JWKS URL (SSRF-checked).
         #[arg(long)]
         jwks_url: Option<String>,
-        /// Allow fetching `jku` headers from the card.
+        /// Allow fetching `jku` headers from the card pinned to `--allowed-jku-origin`.
         #[arg(long, default_value_t = false)]
         allow_jku_fetch: bool,
+        /// Explicit trusted `scheme://host[:port]` origins allowed for remote `jku` fetches
+        /// (repeatable; required when `--allow-jku-fetch` is set).
+        #[arg(long = "allowed-jku-origin")]
+        allowed_jku_origins: Vec<String>,
         /// Require all signatures (`all`) or at least one (`any`).
         #[arg(long, default_value = "any")]
         mode: String,
@@ -270,7 +310,7 @@ pub enum CliCommand {
 }
 
 /// Nested subcommands for `oms-a2a push-config`.
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub enum PushConfigCommand {
     /// Create a push notification config (`CreateTaskPushNotificationConfig`).
     Create {
@@ -328,6 +368,60 @@ pub enum PushConfigCommand {
     },
 }
 
+impl fmt::Debug for PushConfigCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Create {
+                url,
+                task_id,
+                webhook_url,
+                token,
+                auth_scheme,
+                auth_credentials,
+            } => formatter
+                .debug_struct("Create")
+                .field("url", &crate::model::ids::redact_url_for_debug(url))
+                .field("task_id", task_id)
+                .field(
+                    "webhook_url",
+                    &crate::model::ids::redact_url_for_debug(webhook_url),
+                )
+                .field("token", &token.as_ref().map(|_| "<REDACTED>"))
+                .field("auth_scheme", auth_scheme)
+                .field(
+                    "auth_credentials",
+                    &auth_credentials.as_ref().map(|_| "<REDACTED>"),
+                )
+                .finish(),
+            Self::Get {
+                url,
+                task_id,
+                config_id,
+            } => formatter
+                .debug_struct("Get")
+                .field("url", &crate::model::ids::redact_url_for_debug(url))
+                .field("task_id", task_id)
+                .field("config_id", config_id)
+                .finish(),
+            Self::List { url, task_id } => formatter
+                .debug_struct("List")
+                .field("url", &crate::model::ids::redact_url_for_debug(url))
+                .field("task_id", task_id)
+                .finish(),
+            Self::Delete {
+                url,
+                task_id,
+                config_id,
+            } => formatter
+                .debug_struct("Delete")
+                .field("url", &crate::model::ids::redact_url_for_debug(url))
+                .field("task_id", task_id)
+                .field("config_id", config_id)
+                .finish(),
+        }
+    }
+}
+
 /// Execute a parsed [`Cli`] command, writing JSON/NDJSON output into `out`.
 pub async fn execute_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aError> {
     Box::pin(execute_cli_inner(cli, out)).await
@@ -339,6 +433,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
             url,
             jwks_file,
             allow_jku_fetch,
+            allowed_jku_origins,
         } => {
             let mut cfg = build_client_config(&cli.global)?;
             if let Some(path) = jwks_file {
@@ -349,6 +444,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
                     trusted_keys: KeyStore::from_jwks(&jwks)?,
                     policy: VerificationPolicy::default(),
                     allow_jku_fetch,
+                    allowed_jku_origins,
                 };
             } else if allow_jku_fetch {
                 cfg.card_verification = CardVerificationConfig {
@@ -356,6 +452,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
                     trusted_keys: KeyStore::new(),
                     policy: VerificationPolicy::default(),
                     allow_jku_fetch: true,
+                    allowed_jku_origins,
                 };
             }
             let client = A2aClient::new(cfg)?;
@@ -368,6 +465,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
             jwks_file,
             jwks_url,
             allow_jku_fetch,
+            allowed_jku_origins,
             mode,
         } => {
             let client = A2aClient::new(build_client_config(&cli.global)?)?;
@@ -382,7 +480,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
                 for jwk in &jwks.keys {
                     if let Some(kid) = &jwk.kid {
                         if let Some(entry) = remote_store.get(kid) {
-                            key_store.insert(entry.clone());
+                            key_store.insert_if_absent(entry.clone());
                         }
                     }
                 }
@@ -429,6 +527,7 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
                 trusted_keys: key_store,
                 policy,
                 allow_jku_fetch,
+                allowed_jku_origins,
             };
             let verify_client = A2aClient::new(cfg)?;
             let res = verify_client
@@ -804,10 +903,37 @@ async fn resolve_cli_interface(
 }
 
 pub(crate) fn read_text_file(path: &PathBuf) -> Result<String, A2aError> {
-    std::fs::read_to_string(path).map_err(|err| {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|err| {
         A2aError::invalid_field(
             "file",
-            format!("failed reading `{}`: {err}", path.display()),
+            format!("failed opening `{}`: {err}", path.display()),
+        )
+    })?;
+    let limit = u64::try_from(MAX_CLI_TEXT_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            A2aError::invalid_field(
+                "file",
+                format!("failed reading `{}`: {err}", path.display()),
+            )
+        })?;
+    if buf.len() > MAX_CLI_TEXT_FILE_BYTES {
+        return Err(A2aError::payload_too_large(
+            format!(
+                "file `{}` exceeds maximum permitted size of {MAX_CLI_TEXT_FILE_BYTES} bytes",
+                path.display()
+            ),
+            MAX_CLI_TEXT_FILE_BYTES,
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        A2aError::invalid_field(
+            "file",
+            format!("file `{}` is not valid UTF-8: {err}", path.display()),
         )
     })
 }

@@ -22,8 +22,8 @@ use crate::{error::A2aError, model::Timestamp};
 /// Minimum permitted RSA modulus length in bits (2048-bit security floor).
 pub const MIN_RSA_MODULUS_BITS: usize = 2_048;
 
-/// Maximum permitted RSA modulus length in bits (8192-bit `DoS` ceiling).
-pub const MAX_RSA_MODULUS_BITS: usize = 8_192;
+/// Maximum permitted RSA modulus length in bits (4096-bit `DoS` ceiling aligned with `rsa` crate).
+pub const MAX_RSA_MODULUS_BITS: usize = 4_096;
 
 /// Maximum PEM document size accepted for key import (64 KiB).
 pub const MAX_KEY_PEM_BYTES: usize = 64 * 1024;
@@ -169,7 +169,7 @@ impl fmt::Debug for PublicSigningKey {
             Self::P256(_) => formatter.write_str("PublicSigningKey::P256"),
             Self::Rsa(key) => formatter
                 .debug_tuple("PublicSigningKey::Rsa")
-                .field(&key.size().saturating_mul(8))
+                .field(&key.n().bits())
                 .finish(),
         }
     }
@@ -378,7 +378,7 @@ impl PublicSigningKey {
 }
 
 fn validate_rsa_public_key(key: &RsaPublicKey) -> Result<(), A2aError> {
-    let bits = key.size().saturating_mul(8);
+    let bits = key.n().bits();
     if bits < MIN_RSA_MODULUS_BITS {
         return Err(A2aError::signature(format!(
             "RSA key size {bits} bits is below minimum {MIN_RSA_MODULUS_BITS} bits"
@@ -542,10 +542,12 @@ impl PrivateSigningKey {
                 sig.to_bytes().to_vec()
             }
             PrivateKeyInner::P256(key) => {
-                // RFC 7518 Section 3.4: ES256 uses fixed-width 64-byte IEEE P1363 `R || S`.
+                // RFC 7518 Section 3.4: ES256 uses fixed-width 64-byte IEEE P1363 `R || S` with
+                // canonical low-S normalization to prevent signature malleability.
                 let sig: p256::ecdsa::Signature =
                     p256::ecdsa::signature::Signer::sign(key, signing_input);
-                sig.to_bytes().to_vec()
+                let canonical = sig.normalize_s().unwrap_or(sig);
+                canonical.to_bytes().to_vec()
             }
             PrivateKeyInner::Rsa(key) => {
                 use rsa::{
@@ -643,18 +645,20 @@ impl KeyStore {
 
     /// Build a key store from an RFC 7517 [`Jwks`].
     ///
-    /// Every key in the JWKS must have a non-empty `kid`.
+    /// Every key in the JWKS must have a valid, unique `kid`. Duplicate `kid` values are rejected
+    /// fail-closed rather than silently overwriting earlier entries.
     pub fn from_jwks(jwks: &Jwks) -> Result<Self, A2aError> {
         let mut store = Self::new();
         for jwk in &jwks.keys {
-            let kid = jwk
-                .kid
-                .as_deref()
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .ok_or_else(|| {
-                    A2aError::signature("JWKS entry missing required `kid` parameter")
-                })?;
+            let raw_kid = jwk.kid.as_deref().ok_or_else(|| {
+                A2aError::signature("JWKS entry missing required `kid` parameter")
+            })?;
+            let kid = validate_kid(raw_kid)?;
+            if store.entries.contains_key(&kid) {
+                return Err(A2aError::signature(format!(
+                    "JWKS contains duplicate `kid` `{kid}`"
+                )));
+            }
             let public_key = PublicSigningKey::from_jwk(jwk)?;
             let mut entry = VerificationKeyEntry::new(kid, public_key);
             if let Some(nbf) = jwk.nbf {
@@ -671,6 +675,18 @@ impl KeyStore {
     /// Insert or replace a key entry by its `kid`.
     pub fn insert(&mut self, entry: VerificationKeyEntry) {
         self.entries.insert(entry.kid.clone(), entry);
+    }
+
+    /// Insert a key entry ONLY if no entry (active OR revoked) already exists for `entry.kid`.
+    ///
+    /// Returns `true` if inserted, or `false` if a pinned or revoked key with the same `kid`
+    /// already exists and was preserved untouched.
+    pub fn insert_if_absent(&mut self, entry: VerificationKeyEntry) -> bool {
+        if self.entries.contains_key(&entry.kid) {
+            return false;
+        }
+        self.entries.insert(entry.kid.clone(), entry);
+        true
     }
 
     /// Convenience helper to insert an active key with no expiration.
@@ -709,14 +725,13 @@ impl KeyStore {
     }
 }
 
-fn validate_kid(kid: &str) -> Result<String, A2aError> {
-    let trimmed = kid.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+pub(crate) fn validate_kid(kid: &str) -> Result<String, A2aError> {
+    if kid.is_empty() || kid.len() > 256 || kid.chars().any(char::is_control) || kid != kid.trim() {
         return Err(A2aError::signature(
-            "signing key `kid` must be non-empty, <= 256 bytes, and contain no control characters",
+            "signing key `kid` must be non-empty, <= 256 bytes, and contain no control characters or leading/trailing whitespace",
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(kid.to_owned())
 }
 
 fn validate_pem_bounds(pem: &str) -> Result<(), A2aError> {

@@ -2,12 +2,19 @@
 //! (`subtle`) for API Keys, Bearer tokens, HTTP Basic, mTLS client certificates, composite chains,
 //! and explicit opt-in anonymous access.
 
-use std::{collections::HashMap, fmt, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderName, header};
+use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{outbound::ApiKeyLocation, tls::ClientCertIdentity},
@@ -41,14 +48,14 @@ pub trait InboundAuthenticator: Send + Sync + 'static {
     }
 }
 
-/// Constant-time string comparison via `subtle::ConstantTimeEq` without leaking secret content.
+/// Constant-time string comparison via SHA-256 digest + `subtle::ConstantTimeEq` without
+/// short-circuiting on length mismatches or leaking secret content/length via timing.
 pub fn constant_time_eq_str(lhs: &str, rhs: &str) -> bool {
-    let lhs_bytes = lhs.as_bytes();
-    let rhs_bytes = rhs.as_bytes();
-    if lhs_bytes.len() != rhs_bytes.len() {
-        return false;
-    }
-    bool::from(lhs_bytes.ct_eq(rhs_bytes))
+    let lhs_digest: [u8; 32] = Sha256::digest(lhs.as_bytes()).into();
+    let rhs_digest: [u8; 32] = Sha256::digest(rhs.as_bytes()).into();
+    let digest_eq = lhs_digest.ct_eq(&rhs_digest);
+    let len_eq = (lhs.len() as u64).ct_eq(&(rhs.len() as u64));
+    bool::from(digest_eq & len_eq)
 }
 
 /// Constant-time API key authenticator supporting `header`, `query`, and `cookie` locations.
@@ -101,33 +108,80 @@ impl ApiKeyAuthenticator {
         self
     }
 
-    fn extract_key(&self, ctx: &AuthContext<'_>) -> Option<String> {
+    fn extract_key(&self, ctx: &AuthContext<'_>) -> Result<Option<Zeroizing<String>>, A2aError> {
         match self.location {
-            ApiKeyLocation::Header => self
-                .header_name
-                .as_ref()
-                .and_then(|hdr| ctx.headers.get(hdr))
-                .and_then(|val| val.to_str().ok())
-                .map(|val| val.trim().to_owned()),
+            ApiKeyLocation::Header => {
+                let Some(hdr) = self.header_name.as_ref() else {
+                    return Ok(None);
+                };
+                let mut found: Option<Zeroizing<String>> = None;
+                for val in ctx.headers.get_all(hdr) {
+                    if found.is_some() {
+                        return Err(A2aError::Unauthenticated {
+                            message: format!("duplicate API key header `{}` rejected", self.name),
+                            challenge: self.www_authenticate_challenge(),
+                        });
+                    }
+                    let Ok(text) = val.to_str() else {
+                        return Err(A2aError::Unauthenticated {
+                            message: "API key header contains non-ASCII bytes".to_owned(),
+                            challenge: self.www_authenticate_challenge(),
+                        });
+                    };
+                    found = Some(Zeroizing::new(text.trim().to_owned()));
+                }
+                Ok(found)
+            }
             ApiKeyLocation::Query => {
-                let query = ctx.query?;
+                let Some(query) = ctx.query else {
+                    return Ok(None);
+                };
+                let mut found: Option<Zeroizing<String>> = None;
                 for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
                     if key == self.name {
-                        return Some(val.into_owned());
+                        if found.is_some() {
+                            return Err(A2aError::Unauthenticated {
+                                message: format!(
+                                    "duplicate API key query parameter `{}` rejected",
+                                    self.name
+                                ),
+                                challenge: self.www_authenticate_challenge(),
+                            });
+                        }
+                        found = Some(Zeroizing::new(val.into_owned()));
                     }
                 }
-                None
+                Ok(found)
             }
             ApiKeyLocation::Cookie => {
-                let raw_cookie = ctx.headers.get(header::COOKIE)?.to_str().ok()?;
-                for pair in raw_cookie.split(';') {
-                    if let Some((key, val)) = pair.trim().split_once('=') {
-                        if key.trim() == self.name {
-                            return Some(val.trim().to_owned());
+                // RFC 9113 Section 8.2.3: HTTP/2 may split cookies across multiple Cookie header
+                // fields; scan all of them and reject duplicate keys of the same API key name.
+                let mut found: Option<Zeroizing<String>> = None;
+                for raw_hdr in ctx.headers.get_all(header::COOKIE) {
+                    let Ok(raw_cookie) = raw_hdr.to_str() else {
+                        return Err(A2aError::Unauthenticated {
+                            message: "Cookie header contains non-ASCII bytes".to_owned(),
+                            challenge: self.www_authenticate_challenge(),
+                        });
+                    };
+                    for pair in raw_cookie.split(';') {
+                        if let Some((key, val)) = pair.trim().split_once('=') {
+                            if key.trim() == self.name {
+                                if found.is_some() {
+                                    return Err(A2aError::Unauthenticated {
+                                        message: format!(
+                                            "duplicate API key cookie `{}` rejected",
+                                            self.name
+                                        ),
+                                        challenge: self.www_authenticate_challenge(),
+                                    });
+                                }
+                                found = Some(Zeroizing::new(val.trim().to_owned()));
+                            }
                         }
                     }
                 }
-                None
+                Ok(found)
             }
         }
     }
@@ -136,7 +190,7 @@ impl ApiKeyAuthenticator {
 #[async_trait]
 impl InboundAuthenticator for ApiKeyAuthenticator {
     async fn authenticate(&self, ctx: &AuthContext<'_>) -> Result<CallerIdentity, A2aError> {
-        let Some(provided) = self.extract_key(ctx) else {
+        let Some(provided) = self.extract_key(ctx)? else {
             return Err(A2aError::Unauthenticated {
                 message: format!(
                     "missing API key in {} `{}`",
@@ -149,7 +203,7 @@ impl InboundAuthenticator for ApiKeyAuthenticator {
 
         let mut matched: Option<CallerIdentity> = None;
         for (expected, identity) in &self.entries {
-            if constant_time_eq_str(&provided, expected.expose_secret()) {
+            if constant_time_eq_str(provided.as_str(), expected.expose_secret()) {
                 matched = Some(identity.clone());
             }
         }
@@ -213,10 +267,15 @@ impl BearerTokenAuthenticator {
 #[async_trait]
 impl InboundAuthenticator for BearerTokenAuthenticator {
     async fn authenticate(&self, ctx: &AuthContext<'_>) -> Result<CallerIdentity, A2aError> {
-        let token = extract_bearer_token(ctx.headers).ok_or_else(|| A2aError::Unauthenticated {
-            message: "missing HTTP Bearer token".to_owned(),
-            challenge: self.www_authenticate_challenge(),
-        })?;
+        let token = extract_bearer_token(ctx.headers)
+            .map_err(|err| A2aError::Unauthenticated {
+                message: err.public_message(),
+                challenge: self.www_authenticate_challenge(),
+            })?
+            .ok_or_else(|| A2aError::Unauthenticated {
+                message: "missing HTTP Bearer token".to_owned(),
+                challenge: self.www_authenticate_challenge(),
+            })?;
 
         let mut matched: Option<CallerIdentity> = None;
         for (expected, identity) in &self.tokens {
@@ -275,16 +334,12 @@ impl BasicAuthAuthenticator {
 #[async_trait]
 impl InboundAuthenticator for BasicAuthAuthenticator {
     async fn authenticate(&self, ctx: &AuthContext<'_>) -> Result<CallerIdentity, A2aError> {
-        let Some(auth_val) = ctx
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|val| val.to_str().ok())
-        else {
-            return Err(A2aError::Unauthenticated {
+        let auth_val = extract_single_authorization_header(ctx.headers)?.ok_or_else(|| {
+            A2aError::Unauthenticated {
                 message: "missing HTTP Basic credentials".to_owned(),
                 challenge: self.www_authenticate_challenge(),
-            });
-        };
+            }
+        })?;
 
         let Some(encoded) = strip_auth_scheme(auth_val, "Basic") else {
             return Err(A2aError::Unauthenticated {
@@ -293,16 +348,21 @@ impl InboundAuthenticator for BasicAuthAuthenticator {
             });
         };
 
-        let decoded = STANDARD
-            .decode(encoded)
-            .map_err(|_| A2aError::Unauthenticated {
-                message: "malformed base64 in HTTP Basic credentials".to_owned(),
+        let decoded =
+            Zeroizing::new(
+                STANDARD
+                    .decode(encoded)
+                    .map_err(|_| A2aError::Unauthenticated {
+                        message: "malformed base64 in HTTP Basic credentials".to_owned(),
+                        challenge: self.www_authenticate_challenge(),
+                    })?,
+            );
+        let text = Zeroizing::new(String::from_utf8(decoded.to_vec()).map_err(|_| {
+            A2aError::Unauthenticated {
+                message: "HTTP Basic credentials are not valid UTF-8".to_owned(),
                 challenge: self.www_authenticate_challenge(),
-            })?;
-        let text = String::from_utf8(decoded).map_err(|_| A2aError::Unauthenticated {
-            message: "HTTP Basic credentials are not valid UTF-8".to_owned(),
-            challenge: self.www_authenticate_challenge(),
-        })?;
+            }
+        })?);
         let Some((provided_user, provided_pass)) = text.split_once(':') else {
             return Err(A2aError::Unauthenticated {
                 message: "HTTP Basic credentials missing `:` separator".to_owned(),
@@ -329,17 +389,33 @@ impl InboundAuthenticator for BasicAuthAuthenticator {
     }
 }
 
+/// Typed X.509 certificate attribute selector for [`MtlsAuthenticator`], preventing cross-attribute
+/// impersonation (e.g. a CA-signed CN spoofing a SHA-256 fingerprint or SPIFFE URI SAN).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MtlsMatchRule {
+    /// Match exact lowercase SHA-256 hex digest of the DER leaf certificate.
+    Sha256Fingerprint(String),
+    /// Match exact X.509 URI SAN (e.g. SPIFFE ID `spiffe://...`).
+    UriSan(String),
+    /// Match exact normalized lowercase X.509 DNS SAN.
+    DnsSan(String),
+    /// Match exact Subject Common Name (`CN`).
+    CommonName(String),
+}
+
 /// Mutual TLS (mTLS) client certificate authenticator extracting caller identity from the verified
-/// TLS peer certificate.
+/// TLS peer certificate with typed allowlist matching and certificate revocation checks.
 #[derive(Debug, Clone, Default)]
 pub struct MtlsAuthenticator {
-    allowlist: HashMap<String, CallerIdentity>,
+    allowlist: HashMap<MtlsMatchRule, CallerIdentity>,
+    revoked_fingerprints: HashSet<String>,
+    revoked_serials: HashSet<String>,
     default_tenant: Option<TenantId>,
     default_scopes: Vec<String>,
 }
 
 impl MtlsAuthenticator {
-    /// Accept any client certificate verified by the server's trusted CA bundle.
+    /// Accept any non-revoked client certificate verified by the server's trusted CA bundle.
     pub fn any_verified_client() -> Self {
         Self::default()
     }
@@ -350,14 +426,69 @@ impl MtlsAuthenticator {
         self
     }
 
-    /// Restrict authentication to explicitly mapped certificate identities (CN, DNS SAN, URI SAN,
-    /// or SHA-256 fingerprint).
-    pub fn with_allowed_cert(
-        mut self,
-        match_key: impl Into<String>,
+    /// Restrict authentication using an explicitly typed [`MtlsMatchRule`].
+    pub fn with_allowed_rule(mut self, rule: MtlsMatchRule, identity: CallerIdentity) -> Self {
+        let normalized = match rule {
+            MtlsMatchRule::Sha256Fingerprint(fp) => {
+                MtlsMatchRule::Sha256Fingerprint(fp.trim().to_ascii_lowercase())
+            }
+            MtlsMatchRule::DnsSan(dns) => MtlsMatchRule::DnsSan(dns.trim().to_ascii_lowercase()),
+            other => other,
+        };
+        self.allowlist.insert(normalized, identity);
+        self
+    }
+
+    /// Allow a client certificate matching exact DER SHA-256 hex fingerprint.
+    pub fn with_allowed_fingerprint(
+        self,
+        sha256_hex: impl Into<String>,
         identity: CallerIdentity,
     ) -> Self {
-        self.allowlist.insert(match_key.into(), identity);
+        self.with_allowed_rule(
+            MtlsMatchRule::Sha256Fingerprint(sha256_hex.into()),
+            identity,
+        )
+    }
+
+    /// Allow a client certificate carrying an exact URI SAN (e.g. SPIFFE ID).
+    pub fn with_allowed_uri_san(
+        self,
+        uri_san: impl Into<String>,
+        identity: CallerIdentity,
+    ) -> Self {
+        self.with_allowed_rule(MtlsMatchRule::UriSan(uri_san.into()), identity)
+    }
+
+    /// Allow a client certificate carrying an exact DNS SAN.
+    pub fn with_allowed_dns_san(
+        self,
+        dns_san: impl Into<String>,
+        identity: CallerIdentity,
+    ) -> Self {
+        self.with_allowed_rule(MtlsMatchRule::DnsSan(dns_san.into()), identity)
+    }
+
+    /// Allow a client certificate carrying an exact Subject Common Name (`CN`).
+    pub fn with_allowed_common_name(
+        self,
+        common_name: impl Into<String>,
+        identity: CallerIdentity,
+    ) -> Self {
+        self.with_allowed_rule(MtlsMatchRule::CommonName(common_name.into()), identity)
+    }
+
+    /// Revoke a client certificate by lowercase SHA-256 hex fingerprint.
+    pub fn with_revoked_fingerprint(mut self, sha256_hex: impl Into<String>) -> Self {
+        self.revoked_fingerprints
+            .insert(sha256_hex.into().trim().to_ascii_lowercase());
+        self
+    }
+
+    /// Revoke a client certificate by lowercase hex serial number.
+    pub fn with_revoked_serial(mut self, serial_hex: impl Into<String>) -> Self {
+        self.revoked_serials
+            .insert(serial_hex.into().trim().to_ascii_lowercase());
         self
     }
 }
@@ -372,22 +503,36 @@ impl InboundAuthenticator for MtlsAuthenticator {
             });
         };
 
+        if self.revoked_fingerprints.contains(&cert.sha256_fingerprint)
+            || self.revoked_serials.contains(&cert.serial_hex)
+        {
+            return Err(A2aError::Unauthenticated {
+                message: "mTLS client certificate has been revoked".to_owned(),
+                challenge: None,
+            });
+        }
+
         if !self.allowlist.is_empty() {
-            if let Some(id) = self.allowlist.get(&cert.sha256_fingerprint) {
+            if let Some(id) = self.allowlist.get(&MtlsMatchRule::Sha256Fingerprint(
+                cert.sha256_fingerprint.clone(),
+            )) {
                 return Ok(id.clone());
             }
             for uri in &cert.uri_sans {
-                if let Some(id) = self.allowlist.get(uri) {
+                if let Some(id) = self.allowlist.get(&MtlsMatchRule::UriSan(uri.clone())) {
                     return Ok(id.clone());
                 }
             }
             for dns in &cert.dns_sans {
-                if let Some(id) = self.allowlist.get(dns) {
+                if let Some(id) = self
+                    .allowlist
+                    .get(&MtlsMatchRule::DnsSan(dns.to_ascii_lowercase()))
+                {
                     return Ok(id.clone());
                 }
             }
             if let Some(cn) = &cert.common_name {
-                if let Some(id) = self.allowlist.get(cn) {
+                if let Some(id) = self.allowlist.get(&MtlsMatchRule::CommonName(cn.clone())) {
                     return Ok(id.clone());
                 }
             }
@@ -494,8 +639,11 @@ impl AnonymousAuthenticator {
 #[async_trait]
 impl InboundAuthenticator for AnonymousAuthenticator {
     async fn authenticate(&self, _ctx: &AuthContext<'_>) -> Result<CallerIdentity, A2aError> {
+        // Assign a fresh per-request ephemeral principal so anonymous callers never share a
+        // single task/idempotency/push-config bucket.
+        let ephemeral = format!("{}:{}", self.principal, uuid::Uuid::new_v4());
         CallerIdentity::new(
-            self.principal.clone(),
+            ephemeral,
             self.tenant.clone(),
             std::iter::empty::<String>(),
             "anonymous",
@@ -508,9 +656,31 @@ pub fn is_authenticated_caller(caller: &CallerIdentity) -> bool {
     !caller.auth_scheme().eq_ignore_ascii_case("anonymous")
 }
 
-pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    strip_auth_scheme(raw, "Bearer")
+pub(crate) fn extract_single_authorization_header(
+    headers: &HeaderMap,
+) -> Result<Option<&str>, A2aError> {
+    let mut found: Option<&str> = None;
+    for val in headers.get_all(header::AUTHORIZATION) {
+        if found.is_some() {
+            return Err(A2aError::Unauthenticated {
+                message: "duplicate Authorization headers are forbidden".to_owned(),
+                challenge: None,
+            });
+        }
+        let text = val.to_str().map_err(|_| A2aError::Unauthenticated {
+            message: "Authorization header contains non-ASCII bytes".to_owned(),
+            challenge: None,
+        })?;
+        found = Some(text);
+    }
+    Ok(found)
+}
+
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, A2aError> {
+    let Some(raw) = extract_single_authorization_header(headers)? else {
+        return Ok(None);
+    };
+    Ok(strip_auth_scheme(raw, "Bearer"))
 }
 
 pub(crate) fn strip_auth_scheme<'a>(

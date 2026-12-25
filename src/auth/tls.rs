@@ -9,7 +9,9 @@ use rustls::{
     server::WebPkiClientVerifier,
     version::{TLS12, TLS13},
 };
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use rustls_pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject as _,
+};
 use sha2::{Digest as _, Sha256};
 use x509_parser::{
     extensions::{GeneralName, ParsedExtension},
@@ -52,6 +54,9 @@ pub struct TlsServerConfig {
     pub private_key_pem: SecretString,
     /// Optional PEM-encoded CA bundle trusted to verify mTLS client certificates.
     pub client_ca_pem: Option<String>,
+    /// Optional PEM-encoded X.509 Certificate Revocation Lists (CRLs) enforced during mTLS client
+    /// certificate verification.
+    pub client_crls_pem: Vec<String>,
     /// Whether client certificates are ignored, optional, or required.
     pub client_auth_mode: ClientAuthMode,
     /// Permit TLS 1.2 alongside TLS 1.3 (defaults to `false`: TLS 1.3 only per Section 13.4).
@@ -65,6 +70,7 @@ impl fmt::Debug for TlsServerConfig {
             .field("cert_chain_pem_bytes", &self.cert_chain_pem.len())
             .field("private_key_pem", &"<REDACTED>")
             .field("has_client_ca", &self.client_ca_pem.is_some())
+            .field("client_crl_count", &self.client_crls_pem.len())
             .field("client_auth_mode", &self.client_auth_mode)
             .field("allow_tls12", &self.allow_tls12)
             .finish()
@@ -78,6 +84,7 @@ impl TlsServerConfig {
             cert_chain_pem: cert_chain_pem.into(),
             private_key_pem,
             client_ca_pem: None,
+            client_crls_pem: Vec::new(),
             client_auth_mode: ClientAuthMode::None,
             allow_tls12: false,
         }
@@ -91,6 +98,12 @@ impl TlsServerConfig {
     ) -> Self {
         self.client_ca_pem = Some(client_ca_pem.into());
         self.client_auth_mode = mode;
+        self
+    }
+
+    /// Attach a PEM-encoded X.509 Certificate Revocation List (CRL) enforced on mTLS clients.
+    pub fn with_client_crl_pem(mut self, crl_pem: impl Into<String>) -> Self {
+        self.client_crls_pem.push(crl_pem.into());
         self
     }
 
@@ -130,6 +143,10 @@ impl TlsServerConfig {
                 let roots = build_root_store_from_pem(ca_pem)?;
                 let mut verifier_builder =
                     WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+                if !self.client_crls_pem.is_empty() {
+                    let crls = parse_crls_pem(&self.client_crls_pem)?;
+                    verifier_builder = verifier_builder.with_crls(crls);
+                }
                 if self.client_auth_mode == ClientAuthMode::Optional {
                     verifier_builder = verifier_builder.allow_unauthenticated();
                 }
@@ -291,6 +308,8 @@ impl TlsClientConfig {
 pub struct ClientCertIdentity {
     /// Lowercase SHA-256 hex digest of the DER-encoded leaf certificate.
     pub sha256_fingerprint: String,
+    /// Lowercase hex representation of the certificate serial number.
+    pub serial_hex: String,
     /// Subject Common Name (`CN`), if present.
     pub common_name: Option<String>,
     /// Subject Alternative Name DNS entries.
@@ -319,6 +338,15 @@ impl ClientCertIdentity {
                 challenge: None,
             })?;
 
+        let raw_serial = parsed.raw_serial();
+        let mut serial_hex = String::with_capacity(raw_serial.len().saturating_mul(2));
+        for byte in raw_serial {
+            use std::fmt::Write as _;
+            if write!(serial_hex, "{byte:02x}").is_err() {
+                break;
+            }
+        }
+
         let common_name = parsed
             .subject()
             .iter_common_name()
@@ -344,6 +372,7 @@ impl ClientCertIdentity {
 
         Ok(Self {
             sha256_fingerprint: fingerprint,
+            serial_hex,
             common_name,
             dns_sans,
             uri_sans,
@@ -351,17 +380,21 @@ impl ClientCertIdentity {
         })
     }
 
-    /// Derive a canonical principal identifier preferring SPIFFE/URI SAN, then DNS SAN, then CN,
-    /// then certificate SHA-256 thumbprint.
+    /// Derive a canonical attribute-namespaced principal identifier preferring URI SAN
+    /// (`mtls:uri:...`), then DNS SAN (`mtls:dns:...`), then CN (`mtls:cn:...`), then certificate
+    /// SHA-256 thumbprint (`mtls:sha256:...`).
+    ///
+    /// Distinct prefixes prevent cross-attribute impersonation (e.g. a CN spoofing a DNS SAN,
+    /// SPIFFE URI, or SHA-256 thumbprint).
     pub fn canonical_principal(&self) -> String {
         if let Some(uri) = self.uri_sans.first() {
-            return uri.clone();
+            return format!("mtls:uri:{uri}");
         }
         if let Some(dns) = self.dns_sans.first() {
-            return format!("mtls:{dns}");
+            return format!("mtls:dns:{}", dns.to_ascii_lowercase());
         }
         if let Some(cn) = &self.common_name {
-            return format!("mtls:{cn}");
+            return format!("mtls:cn:{cn}");
         }
         format!("mtls:sha256:{}", self.sha256_fingerprint)
     }
@@ -420,4 +453,39 @@ fn build_root_store_from_pem(ca_pem: &str) -> Result<RootCertStore, A2aError> {
         })?;
     }
     Ok(roots)
+}
+
+fn parse_crls_pem(
+    crl_pems: &[String],
+) -> Result<Vec<CertificateRevocationListDer<'static>>, A2aError> {
+    let mut out = Vec::new();
+    for pem in crl_pems {
+        if pem.len() > MAX_TLS_PEM_BYTES {
+            return Err(A2aError::payload_too_large(
+                "TLS CRL PEM exceeds maximum size",
+                MAX_TLS_PEM_BYTES,
+            ));
+        }
+        let mut found_any = false;
+        for item in CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()) {
+            if out.len() >= MAX_TLS_CERTS {
+                return Err(A2aError::invalid_field(
+                    "tls.clientCrlsPem",
+                    format!("CRL bundle exceeds maximum of {MAX_TLS_CERTS} CRLs"),
+                ));
+            }
+            let crl = item.map_err(|err| {
+                A2aError::invalid_field("tls.clientCrlsPem", format!("invalid PEM CRL: {err}"))
+            })?;
+            out.push(crl);
+            found_any = true;
+        }
+        if !found_any {
+            return Err(A2aError::invalid_field(
+                "tls.clientCrlsPem",
+                "PEM CRL input contains no X.509 CRL entries",
+            ));
+        }
+    }
+    Ok(out)
 }

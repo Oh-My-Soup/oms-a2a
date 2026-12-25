@@ -16,8 +16,8 @@ pub use jwks::{
     VerificationKeyEntry,
 };
 pub use jws::{
-    JwsProtectedHeader, MAX_PROTECTED_HEADER_BYTES, MAX_SIGNATURE_BYTES, SignatureFailure,
-    SigningOptions, VerificationMode, VerificationPolicy, VerificationReport, VerifiedSignature,
-    parse_protected_header, sign_agent_card, sign_agent_card_in_place, verify_agent_card,
-    verify_agent_card_json,
+    JwsProtectedHeader, MAX_CARD_SIGNATURES, MAX_PROTECTED_HEADER_BYTES, MAX_SIGNATURE_BYTES,
+    SignatureFailure, SigningOptions, VerificationMode, VerificationPolicy, VerificationReport,
+    VerifiedSignature, parse_protected_header, sign_agent_card, sign_agent_card_in_place,
+    verify_agent_card, verify_agent_card_json,
 };

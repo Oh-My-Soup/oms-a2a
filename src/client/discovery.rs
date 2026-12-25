@@ -18,7 +18,7 @@ use crate::{
     compat::{DetectedCardVersion, parse_agent_card_any_version},
     error::A2aError,
     model::AgentCard,
-    net_policy::{RedirectMode, UrlPurpose},
+    net_policy::{RedirectMode, UrlPurpose, canonical_origin},
     server::discovery::WELL_KNOWN_V03_AGENT_CARD_PATH,
     signing::{
         Jwks, KeyStore, VerificationPolicy, VerificationReport, parse_protected_header,
@@ -50,13 +50,19 @@ pub enum CardVerificationMode {
 pub struct CardVerificationConfig {
     /// Whether signatures are ignored, verified if present, or strictly required.
     pub mode: CardVerificationMode,
-    /// Static trusted verification keys.
+    /// Static trusted verification keys (pinned keys and revoked keys here are NEVER overwritten by
+    /// remote `jku` fetches).
     pub trusted_keys: KeyStore,
     /// JWS verification policy (timestamps, `AnyValid` vs `AllValid`, allowed algorithms).
     pub policy: VerificationPolicy,
     /// Allow fetching missing keys from protected header `jku` URLs via SSRF-checked
-    /// [`PinnedHttpClient`]. Defaults to `false` (explicit opt-in).
+    /// [`PinnedHttpClient`]. Defaults to `false` (explicit opt-in) and ALWAYS requires a non-empty
+    /// [`Self::allowed_jku_origins`] pin list.
     pub allow_jku_fetch: bool,
+    /// Explicit allowlist of canonical `https://host:port` (or origin URL) pins trusted for remote
+    /// `jku` JWKS fetches when [`Self::allow_jku_fetch`] is enabled. Fail-closed: an empty list
+    /// rejects all `jku` fetches even if `allow_jku_fetch` is `true`.
+    pub allowed_jku_origins: Vec<String>,
 }
 
 impl Default for CardVerificationConfig {
@@ -66,6 +72,7 @@ impl Default for CardVerificationConfig {
             trusted_keys: KeyStore::new(),
             policy: VerificationPolicy::default(),
             allow_jku_fetch: false,
+            allowed_jku_origins: Vec::new(),
         }
     }
 }
@@ -314,23 +321,46 @@ async fn verify_discovered_card(
             }
             let mut key_store = config.trusted_keys.clone();
             if config.allow_jku_fetch {
-                let mut fetched_jkus = Vec::new();
+                let pinned_origins = normalize_pinned_origins(&config.allowed_jku_origins)?;
+                let mut fetched_jkus: HashMap<String, KeyStore> = HashMap::new();
                 for sig in &card.signatures {
                     if let Ok(header) = parse_protected_header(&sig.protected) {
-                        if key_store.get(&header.kid).is_none() {
-                            if let Some(jku) = header.jku {
-                                if !fetched_jkus.contains(&jku) && fetched_jkus.len() < 4 {
-                                    let jwks = fetch_jwks(http_client, &jku).await?;
-                                    let fetched_store = KeyStore::from_jwks(&jwks)?;
-                                    for jwk in &jwks.keys {
-                                        if let Some(kid) = &jwk.kid {
-                                            if let Some(entry) = fetched_store.get(kid) {
-                                                key_store.insert(entry.clone());
-                                            }
-                                        }
-                                    }
-                                    fetched_jkus.push(jku);
+                        // Never overwrite an already pinned or revoked key in `trusted_keys`.
+                        if key_store.get(&header.kid).is_some() {
+                            continue;
+                        }
+                        if let Some(jku) = header.jku {
+                            if pinned_origins.is_empty() {
+                                return Err(A2aError::signature(
+                                    "remote `jku` fetching is disabled without explicit `allowed_jku_origins` pins",
+                                ));
+                            }
+                            let parsed_jku = http_client
+                                .net_policy()
+                                .validate_url_syntax(&jku, UrlPurpose::Jwks)?;
+                            let jku_origin = canonical_origin(&parsed_jku);
+                            if !pinned_origins.contains(&jku_origin) {
+                                return Err(A2aError::signature(format!(
+                                    "JWS `jku` origin `{jku_origin}` is not in `allowed_jku_origins`"
+                                )));
+                            }
+                            let remote_store = if let Some(cached_store) = fetched_jkus.get(&jku) {
+                                cached_store
+                            } else {
+                                if fetched_jkus.len() >= 4 {
+                                    continue;
                                 }
+                                let jwks = fetch_jwks(http_client, &jku).await?;
+                                let parsed_store = KeyStore::from_jwks(&jwks)?;
+                                fetched_jkus.insert(jku.clone(), parsed_store);
+                                fetched_jkus.get(&jku).ok_or_else(|| {
+                                    A2aError::signature("failed caching fetched JWKS")
+                                })?
+                            };
+                            if let Some(entry) = remote_store.get(&header.kid) {
+                                // Only insert the requested `kid` if absent (never overwriting
+                                // pinned or revoked entries in `trusted_keys`).
+                                let _inserted = key_store.insert_if_absent(entry.clone());
                             }
                         }
                     }
@@ -340,6 +370,17 @@ async fn verify_discovered_card(
             Ok(Some(report))
         }
     }
+}
+
+fn normalize_pinned_origins(raw_origins: &[String]) -> Result<Vec<String>, A2aError> {
+    let mut normalized = Vec::with_capacity(raw_origins.len());
+    for raw in raw_origins {
+        let parsed = Url::parse(raw.trim()).map_err(|err| {
+            A2aError::signature(format!("invalid `allowed_jku_origins` entry: {err}"))
+        })?;
+        normalized.push(canonical_origin(&parsed));
+    }
+    Ok(normalized)
 }
 
 /// Fetch and parse a remote JWKS document from an SSRF-checked `jku` URL.

@@ -1,8 +1,9 @@
 //! RFC 7519 JWT Bearer authenticator (`EdDSA`, `ES256`, `RS256` via static [`KeyStore`] or
-//! SSRF-checked remote JWKS) and bounded per-caller token-bucket rate limiter.
+//! SSRF-checked remote JWKS with single-flight refresh & miss cooldown) and bounded per-caller
+//! token-bucket rate limiter.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     sync::Mutex,
     time::{Duration, Instant},
@@ -11,13 +12,15 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{HeaderMap, HeaderValue, Method, header};
-use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::{
     auth::inbound::{AuthContext, InboundAuthenticator, extract_bearer_token},
     error::A2aError,
-    model::{SecretString, TenantId, Timestamp, ids::redact_url_for_debug},
+    model::{
+        MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, SecretString, TenantId, Timestamp,
+        ids::redact_url_for_debug,
+    },
     net_policy::{RedirectMode, UrlPurpose},
     runtime::CallerIdentity,
     signing::{Jwks, JwsAlgorithm, KeyStore, PrivateSigningKey, PublicSigningKey},
@@ -29,6 +32,14 @@ pub const MAX_JWT_BYTES: usize = 16 * 1024;
 
 /// Default maximum distinct caller buckets tracked by [`TokenBucketRateLimiter`].
 pub const DEFAULT_MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+/// Default minimum cooldown between outbound remote JWKS refreshes (prevents unknown-`kid`
+/// stampede `DoS`).
+pub const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Maximum idle-eviction probe steps performed per `TokenBucketRateLimiter::check_and_consume`
+/// call (bounds lock hold time to O(1)).
+const MAX_RATE_LIMIT_EVICTION_PROBES: usize = 16;
 
 /// Optional SSRF-checked remote JWKS configuration for [`JwtAuthenticator`].
 #[derive(Clone)]
@@ -58,10 +69,13 @@ pub struct JwtValidationConfig {
     pub expected_issuer: Option<String>,
     /// Optional required JWT `aud` (audience) claim.
     pub expected_audience: Option<String>,
-    /// Allowed asymmetric JWS algorithms (defaults to `EdDSA`, `ES256`, `RS256`).
+    /// Allowed asymmetric JWS algorithms (fail-closed: empty rejects all algorithms; defaults to
+    /// `EdDSA`, `ES256`, `RS256`).
     pub allowed_algorithms: Vec<JwsAlgorithm>,
     /// Clock skew leeway in seconds for `exp` and `nbf`.
     pub clock_skew_secs: i64,
+    /// Require the `exp` expiration claim to be present (defaults to `true` fail-closed).
+    pub require_exp: bool,
     /// Optional claim name containing a tenant identifier (default `"tenant"`).
     pub tenant_claim: String,
 }
@@ -77,18 +91,26 @@ impl Default for JwtValidationConfig {
                 JwsAlgorithm::Rs256,
             ],
             clock_skew_secs: 30,
+            require_exp: true,
             tenant_claim: "tenant".to_owned(),
         }
     }
 }
 
+struct CachedJwksState {
+    store: Option<KeyStore>,
+    fetched_at: Instant,
+}
+
 /// RFC 7519 JWT Bearer authenticator verifying `EdDSA`, `ES256`, and `RS256` signatures via static
-/// [`KeyStore`] or SSRF-checked JWKS URL.
+/// [`KeyStore`] or SSRF-checked JWKS URL with single-flight refresh locking and miss caching.
 pub struct JwtAuthenticator {
     realm: String,
     static_keys: KeyStore,
     remote_jwks: Option<RemoteJwksSource>,
-    cached_remote: RwLock<Option<(KeyStore, Instant)>>,
+    cached_remote: RwLock<Option<CachedJwksState>>,
+    refresh_lock: AsyncMutex<()>,
+    refresh_cooldown: Duration,
     validation: JwtValidationConfig,
 }
 
@@ -98,6 +120,7 @@ impl fmt::Debug for JwtAuthenticator {
             .debug_struct("JwtAuthenticator")
             .field("realm", &self.realm)
             .field("has_remote_jwks", &self.remote_jwks.is_some())
+            .field("refresh_cooldown", &self.refresh_cooldown)
             .field("validation", &self.validation)
             .finish_non_exhaustive()
     }
@@ -111,6 +134,8 @@ impl JwtAuthenticator {
             static_keys,
             remote_jwks: None,
             cached_remote: RwLock::new(None),
+            refresh_lock: AsyncMutex::new(()),
+            refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
             validation,
         }
     }
@@ -122,8 +147,17 @@ impl JwtAuthenticator {
             static_keys: KeyStore::new(),
             remote_jwks: Some(source),
             cached_remote: RwLock::new(None),
+            refresh_lock: AsyncMutex::new(()),
+            refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
             validation,
         }
+    }
+
+    /// Override the minimum cooldown between outbound remote JWKS refreshes (default 30s).
+    pub fn with_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.refresh_cooldown =
+            cooldown.clamp(Duration::from_millis(100), Duration::from_secs(3_600));
+        self
     }
 
     async fn resolve_key(&self, kid: &str, now: Timestamp) -> Result<PublicSigningKey, A2aError> {
@@ -133,69 +167,79 @@ impl JwtAuthenticator {
         }
 
         let Some(remote) = &self.remote_jwks else {
-            return Err(A2aError::Unauthenticated {
-                message: format!("unknown JWT signing key `kid`: `{kid}`"),
-                challenge: self.www_authenticate_challenge(),
-            });
+            return Err(self.unauth(&format!("unknown JWT signing key `kid`: `{kid}`")));
         };
 
-        {
-            let guard = self.cached_remote.read().await;
-            if let Some((store, fetched_at)) = guard.as_ref() {
-                if fetched_at.elapsed() < remote.cache_ttl {
-                    if let Some(entry) = store.get(kid) {
+        // Fast-path read cache: serves known keys within cache_ttl AND suppresses repeated
+        // unknown-`kid` outbound fetches during `refresh_cooldown`.
+        if let Some(result) = self.try_cached_remote(kid, now, remote.cache_ttl).await {
+            return result;
+        }
+
+        // Single-flight refresh lock: coalesce concurrent refreshes into one outbound HTTP GET.
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        // Re-check cache after acquiring single-flight lock (another caller may have refreshed).
+        if let Some(result) = self.try_cached_remote(kid, now, remote.cache_ttl).await {
+            return result;
+        }
+
+        let fetch_result = fetch_remote_jwks_store(remote).await;
+        let fetched_at = Instant::now();
+
+        match fetch_result {
+            Ok(store) => {
+                // ALWAYS update cache BEFORE checking whether `kid` exists in the JWKS so unknown
+                // `kid` misses are cached for `refresh_cooldown` instead of triggering a stampede.
+                let lookup = store
+                    .get(kid)
+                    .ok_or_else(|| self.unauth(&format!("JWT `kid` `{kid}` not found in JWKS")))
+                    .and_then(|entry| {
                         entry.check_active(now)?;
-                        return Ok(entry.key.clone());
-                    }
+                        Ok(entry.key.clone())
+                    });
+                let mut write_guard = self.cached_remote.write().await;
+                *write_guard = Some(CachedJwksState {
+                    store: Some(store),
+                    fetched_at,
+                });
+                lookup
+            }
+            Err(err) => {
+                // Record failed refresh timestamp to enforce cooldown on upstream JWKS outages.
+                let mut write_guard = self.cached_remote.write().await;
+                let existing_store = write_guard.as_ref().and_then(|state| state.store.clone());
+                *write_guard = Some(CachedJwksState {
+                    store: existing_store,
+                    fetched_at,
+                });
+                Err(self.unauth(&err.public_message()))
+            }
+        }
+    }
+
+    async fn try_cached_remote(
+        &self,
+        kid: &str,
+        now: Timestamp,
+        cache_ttl: Duration,
+    ) -> Option<Result<PublicSigningKey, A2aError>> {
+        let guard = self.cached_remote.read().await;
+        let state = guard.as_ref()?;
+        let elapsed = state.fetched_at.elapsed();
+        if elapsed < cache_ttl {
+            if let Some(store) = &state.store {
+                if let Some(entry) = store.get(kid) {
+                    return Some(entry.check_active(now).map(|()| entry.key.clone()));
                 }
             }
         }
-
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-        let resp = remote
-            .http_client
-            .send_buffered(TransportRequest {
-                method: Method::GET,
-                url: &remote.jwks_url,
-                purpose: UrlPurpose::Jwks,
-                headers,
-                body: bytes::Bytes::new(),
-                redirect_mode: Some(RedirectMode::DenyAll),
-                timeout: None,
-                extra_sensitive_headers: &[],
-                secrets_to_scrub: &[],
-            })
-            .await?;
-        if !resp.status.is_success() {
-            return Err(A2aError::Unauthenticated {
-                message: format!(
-                    "failed fetching JWKS for JWT verification (HTTP {})",
-                    resp.status.as_u16()
-                ),
-                challenge: self.www_authenticate_challenge(),
-            });
+        if elapsed < self.refresh_cooldown {
+            return Some(Err(
+                self.unauth(&format!("JWT `kid` `{kid}` not found in cached JWKS"))
+            ));
         }
-        let body_str = std::str::from_utf8(&resp.body).map_err(|_| A2aError::Unauthenticated {
-            message: "JWKS document is not valid UTF-8".to_owned(),
-            challenge: self.www_authenticate_challenge(),
-        })?;
-        let jwks = Jwks::from_json(body_str)?;
-        let store = KeyStore::from_jwks(&jwks)?;
-        let key = store
-            .get(kid)
-            .ok_or_else(|| A2aError::Unauthenticated {
-                message: format!("JWT `kid` `{kid}` not found in JWKS"),
-                challenge: self.www_authenticate_challenge(),
-            })
-            .and_then(|entry| {
-                entry.check_active(now)?;
-                Ok(entry.key.clone())
-            })?;
-
-        let mut write_guard = self.cached_remote.write().await;
-        *write_guard = Some((store, Instant::now()));
-        Ok(key)
+        None
     }
 
     fn unauth(&self, message: &str) -> A2aError {
@@ -206,24 +250,48 @@ impl JwtAuthenticator {
     }
 }
 
-#[derive(Deserialize)]
-struct JwtHeader {
-    alg: String,
-    kid: Option<String>,
+async fn fetch_remote_jwks_store(remote: &RemoteJwksSource) -> Result<KeyStore, A2aError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    let resp = remote
+        .http_client
+        .send_buffered(TransportRequest {
+            method: Method::GET,
+            url: &remote.jwks_url,
+            purpose: UrlPurpose::Jwks,
+            headers,
+            body: bytes::Bytes::new(),
+            redirect_mode: Some(RedirectMode::DenyAll),
+            timeout: None,
+            extra_sensitive_headers: &[],
+            secrets_to_scrub: &[],
+        })
+        .await?;
+    if !resp.status.is_success() {
+        return Err(A2aError::Unauthenticated {
+            message: format!(
+                "failed fetching JWKS for JWT verification (HTTP {})",
+                resp.status.as_u16()
+            ),
+            challenge: None,
+        });
+    }
+    let body_str = std::str::from_utf8(&resp.body).map_err(|_| A2aError::Unauthenticated {
+        message: "JWKS document is not valid UTF-8".to_owned(),
+        challenge: None,
+    })?;
+    let jwks = Jwks::from_json(body_str)?;
+    KeyStore::from_jwks(&jwks)
 }
 
 #[async_trait]
 impl InboundAuthenticator for JwtAuthenticator {
     async fn authenticate(&self, ctx: &AuthContext<'_>) -> Result<CallerIdentity, A2aError> {
-        let token = extract_bearer_token(ctx.headers).ok_or_else(|| A2aError::Unauthenticated {
-            message: "missing Bearer JWT".to_owned(),
-            challenge: self.www_authenticate_challenge(),
-        })?;
+        let token = extract_bearer_token(ctx.headers)
+            .map_err(|err| self.unauth(&err.public_message()))?
+            .ok_or_else(|| self.unauth("missing Bearer JWT"))?;
         if token.len() > MAX_JWT_BYTES {
-            return Err(A2aError::Unauthenticated {
-                message: "JWT exceeds maximum permitted length".to_owned(),
-                challenge: self.www_authenticate_challenge(),
-            });
+            return Err(self.unauth("JWT exceeds maximum permitted length"));
         }
 
         let mut segments = token.split('.');
@@ -243,25 +311,44 @@ impl InboundAuthenticator for JwtAuthenticator {
         let header_bytes = URL_SAFE_NO_PAD
             .decode(header_b64)
             .map_err(|_| self.unauth("invalid base64url in JWT header"))?;
-        let header: JwtHeader = serde_json::from_slice(&header_bytes)
+        let header_val: serde_json::Value = serde_json::from_slice(&header_bytes)
             .map_err(|_| self.unauth("invalid JSON in JWT header"))?;
-        let alg = JwsAlgorithm::parse_strict(&header.alg)
+        let Some(header_obj) = header_val.as_object() else {
+            return Err(self.unauth("JWT header must be a JSON object"));
+        };
+        if header_obj.contains_key("crit") {
+            return Err(self.unauth("JWT contains unsupported `crit` header extensions"));
+        }
+        if let Some(b64_val) = header_obj.get("b64") {
+            if b64_val.as_bool() != Some(true) {
+                return Err(self.unauth("JWT `b64: false` unencoded payloads are not supported"));
+            }
+        }
+
+        let alg_str = header_obj
+            .get("alg")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| self.unauth("JWT header missing string `alg`"))?;
+        let alg = JwsAlgorithm::parse_strict(alg_str)
             .map_err(|err| self.unauth(&err.public_message()))?;
-        if !self.validation.allowed_algorithms.is_empty()
-            && !self.validation.allowed_algorithms.contains(&alg)
-        {
+        if !self.validation.allowed_algorithms.contains(&alg) {
             return Err(self.unauth("JWT algorithm is not permitted"));
         }
-        let kid = header
-            .kid
-            .as_deref()
-            .map(str::trim)
-            .filter(|val| !val.is_empty())
+        let raw_kid = header_obj
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
             .ok_or_else(|| self.unauth("JWT header missing required `kid`"))?;
+        if raw_kid.is_empty()
+            || raw_kid.len() > 256
+            || raw_kid.chars().any(char::is_control)
+            || raw_kid != raw_kid.trim()
+        {
+            return Err(self.unauth("JWT header `kid` is invalid"));
+        }
 
         let now = Timestamp::now_utc();
         let key = self
-            .resolve_key(kid, now)
+            .resolve_key(raw_kid, now)
             .await
             .map_err(|err| self.unauth(&err.public_message()))?;
         if key.algorithm() != alg {
@@ -284,18 +371,41 @@ impl InboundAuthenticator for JwtAuthenticator {
             return Err(self.unauth("JWT payload must be a JSON object"));
         };
 
-        let now_secs = now.seconds();
-        let skew = self.validation.clock_skew_secs.max(0);
-        if let Some(exp) = obj.get("exp").and_then(serde_json::Value::as_i64) {
-            if now_secs > exp.saturating_add(skew) {
-                return Err(self.unauth("JWT has expired"));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Unix timestamps (~1.7e9) fit comfortably within IEEE-754 f64 53-bit significand"
+        )]
+        let now_f64 = (now.seconds() as f64) + (f64::from(now.nanos()) / 1_000_000_000.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "clock skew seconds are small non-negative integers"
+        )]
+        let skew_f64 = self.validation.clock_skew_secs.max(0) as f64;
+
+        match obj.get("exp") {
+            Some(exp_val) => {
+                let exp =
+                    parse_rfc7519_numeric_date(exp_val, "exp").map_err(|msg| self.unauth(&msg))?;
+                // RFC 7519 Section 4.1.4: current time MUST be strictly before `exp` (+ skew).
+                if now_f64 >= exp + skew_f64 {
+                    return Err(self.unauth("JWT has expired"));
+                }
             }
+            None if self.validation.require_exp => {
+                return Err(self.unauth("JWT missing required `exp` claim"));
+            }
+            None => {}
         }
-        if let Some(nbf) = obj.get("nbf").and_then(serde_json::Value::as_i64) {
-            if now_secs.saturating_add(skew) < nbf {
+
+        if let Some(nbf_val) = obj.get("nbf") {
+            let nbf =
+                parse_rfc7519_numeric_date(nbf_val, "nbf").map_err(|msg| self.unauth(&msg))?;
+            // RFC 7519 Section 4.1.5: current time (+ skew) MUST be >= `nbf`.
+            if now_f64 + skew_f64 < nbf {
                 return Err(self.unauth("JWT is not valid yet"));
             }
         }
+
         if let Some(expected_iss) = &self.validation.expected_issuer {
             let iss = obj.get("iss").and_then(serde_json::Value::as_str);
             if iss != Some(expected_iss.as_str()) {
@@ -360,6 +470,28 @@ impl InboundAuthenticator for JwtAuthenticator {
     }
 }
 
+fn parse_rfc7519_numeric_date(val: &serde_json::Value, claim: &str) -> Result<f64, String> {
+    let Some(num) = val.as_number() else {
+        return Err(format!(
+            "JWT `{claim}` claim must be an RFC 7519 NumericDate JSON number"
+        ));
+    };
+    let Some(float) = num.as_f64() else {
+        return Err(format!("JWT `{claim}` claim is not a finite NumericDate"));
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "timestamp bounds are checked against finite f64 NumericDate range"
+    )]
+    let (min_ts, max_ts) = (MIN_TIMESTAMP_SECONDS as f64, MAX_TIMESTAMP_SECONDS as f64);
+    if !float.is_finite() || float < min_ts || float > max_ts {
+        return Err(format!(
+            "JWT `{claim}` claim is outside valid timestamp range"
+        ));
+    }
+    Ok(float)
+}
+
 /// Sign a compact RFC 7519 JWT (`EdDSA`, `ES256`, or `RS256`) using a [`PrivateSigningKey`].
 pub fn sign_compact_jwt(
     signer: &PrivateSigningKey,
@@ -403,6 +535,11 @@ fn verify_jwt_signature(
             }
             let sig = p256::ecdsa::Signature::from_slice(sig_bytes)
                 .map_err(|_| A2aError::signature("malformed ES256 JWT signature"))?;
+            if sig.normalize_s().is_some() {
+                return Err(A2aError::signature(
+                    "ES256 JWT signature rejected due to non-canonical high-S value",
+                ));
+            }
             p256::ecdsa::signature::Verifier::verify(verifying, signing_input, &sig)
                 .map_err(|_| A2aError::signature("ES256 JWT signature verification failed"))
         }
@@ -418,12 +555,20 @@ fn verify_jwt_signature(
     }
 }
 
+struct RateLimitInner {
+    buckets: HashMap<String, BucketState>,
+    order: VecDeque<String>,
+}
+
 /// Bounded per-caller token-bucket rate limiter returning [`A2aError::RateLimited`] when exceeded.
+///
+/// Uses O(1) amortized bounded idle eviction and NEVER evicts active/exhausted buckets (preventing
+/// cardinality-flood eviction-reset bypasses and O(N) mutex scans).
 pub struct TokenBucketRateLimiter {
     capacity: f64,
     refill_per_sec: f64,
     max_buckets: usize,
-    buckets: Mutex<HashMap<String, BucketState>>,
+    state: Mutex<RateLimitInner>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -457,7 +602,10 @@ impl TokenBucketRateLimiter {
             capacity: cap,
             refill_per_sec: rate,
             max_buckets: DEFAULT_MAX_RATE_LIMIT_BUCKETS,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(RateLimitInner {
+                buckets: HashMap::new(),
+                order: VecDeque::new(),
+            }),
         }
     }
 
@@ -471,24 +619,57 @@ impl TokenBucketRateLimiter {
     /// Attempt to consume one request token for `key`.
     pub fn check_and_consume(&self, key: &str) -> Result<(), A2aError> {
         let now = Instant::now();
-        let mut map = self.buckets.lock().map_err(|_| A2aError::Internal {
+        let mut inner = self.state.lock().map_err(|_| A2aError::Internal {
             message: "rate limiter lock poisoned".to_owned(),
         })?;
 
-        if !map.contains_key(key) && map.len() >= self.max_buckets {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, state)| state.last_refill)
-                .map(|(bucket_key, _)| bucket_key.clone())
-            {
-                map.remove(&oldest_key);
+        if !inner.buckets.contains_key(key) {
+            if inner.buckets.len() >= self.max_buckets {
+                // Bounded O(1) probe: evict ONLY fully replenished (idle) buckets so an attacker
+                // cannot flood distinct keys to evict and reset an active exhausted bucket.
+                let mut evicted = false;
+                let probes = inner.order.len().min(MAX_RATE_LIMIT_EVICTION_PROBES);
+                for _ in 0..probes {
+                    let Some(candidate) = inner.order.pop_front() else {
+                        break;
+                    };
+                    let is_idle = inner.buckets.get(&candidate).is_none_or(|bucket| {
+                        let elapsed = now
+                            .saturating_duration_since(bucket.last_refill)
+                            .as_secs_f64();
+                        bucket.tokens + elapsed * self.refill_per_sec >= self.capacity
+                    });
+                    if is_idle {
+                        inner.buckets.remove(&candidate);
+                        evicted = true;
+                        break;
+                    }
+                    inner.order.push_back(candidate);
+                }
+                if !evicted {
+                    return Err(A2aError::RateLimited {
+                        message: "rate limiter capacity saturated by active callers".to_owned(),
+                        retry_after_secs: Some(1),
+                    });
+                }
             }
+            let owned_key = key.to_owned();
+            inner.order.push_back(owned_key.clone());
+            inner.buckets.insert(
+                owned_key,
+                BucketState {
+                    tokens: self.capacity,
+                    last_refill: now,
+                },
+            );
         }
 
-        let bucket = map.entry(key.to_owned()).or_insert(BucketState {
-            tokens: self.capacity,
-            last_refill: now,
-        });
+        let bucket = inner
+            .buckets
+            .get_mut(key)
+            .ok_or_else(|| A2aError::Internal {
+                message: "rate limiter bucket missing after insert".to_owned(),
+            })?;
 
         let elapsed = now
             .saturating_duration_since(bucket.last_refill)

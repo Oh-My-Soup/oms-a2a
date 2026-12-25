@@ -2,24 +2,29 @@
 //! (`EdDSA`, `ES256`, `RS256`) with strict header validation, algorithm pinning, and multi-signature
 //! key rotation support.
 
+use std::collections::BTreeSet;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 use crate::{
     error::A2aError,
     model::{AgentCard, AgentCardSignature, MetadataMap, Timestamp},
+    net_policy::{NetPolicy, UrlPurpose},
     signing::{
         jcs::{canonicalize_agent_card, canonicalize_agent_card_json},
-        jwks::{JwsAlgorithm, KeyStore, PrivateSigningKey, PublicSigningKey},
+        jwks::{JwsAlgorithm, KeyStore, PrivateSigningKey, PublicSigningKey, validate_kid},
     },
 };
 
 /// Maximum permitted length of a decoded JWS protected header JSON object (8 KiB).
 pub const MAX_PROTECTED_HEADER_BYTES: usize = 8 * 1024;
 
-/// Maximum permitted raw signature byte length (1 KiB — covers RSA 8192-bit signatures).
-pub const MAX_SIGNATURE_BYTES: usize = 1_024;
+/// Maximum permitted raw signature byte length (512 bytes — covers RSA 4096-bit signatures).
+pub const MAX_SIGNATURE_BYTES: usize = 512;
+
+/// Maximum number of JWS signatures verified on a single [`AgentCard`] (`CS-37`).
+pub const MAX_CARD_SIGNATURES: usize = 16;
 
 /// Decoded and validated RFC 7515 JWS Protected Header for an A2A [`AgentCardSignature`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +70,8 @@ pub struct VerificationPolicy {
     pub now: Timestamp,
     /// Multi-signature requirement (`AnyValid` vs `AllValid`).
     pub mode: VerificationMode,
-    /// Explicit algorithm allow-list (empty defaults to all 3 safe asymmetric algorithms:
-    /// `EdDSA`, `ES256`, `RS256`).
+    /// Explicit algorithm allow-list (fail-closed: empty rejects all algorithms; defaults to all 3
+    /// safe asymmetric algorithms: `EdDSA`, `ES256`, `RS256`).
     pub allowed_algorithms: Vec<JwsAlgorithm>,
     /// Whether `typ` header must be `"JOSE"` if present.
     pub require_jose_typ_if_present: bool,
@@ -138,6 +143,24 @@ pub fn sign_agent_card(
         jku: options.jku.clone(),
     };
 
+    // Enforce RFC 7515 Section 7.2.1 disjointness between protected and unprotected headers.
+    if let Some(unprotected) = &options.unprotected_header {
+        let mut protected_keys = BTreeSet::from(["alg", "kid"]);
+        if header.typ.is_some() {
+            protected_keys.insert("typ");
+        }
+        if header.jku.is_some() {
+            protected_keys.insert("jku");
+        }
+        for key in unprotected.keys() {
+            if protected_keys.contains(key.as_str()) {
+                return Err(A2aError::signature(format!(
+                    "JWS protected and unprotected headers share duplicate parameter `{key}` (RFC 7515 Section 7.2.1)"
+                )));
+            }
+        }
+    }
+
     let header_json = serde_json::to_vec(&header).map_err(|err| {
         A2aError::signature(format!("failed serializing JWS protected header: {err}"))
     })?;
@@ -168,9 +191,22 @@ pub fn sign_agent_card_in_place(
 
 /// Decode and strictly validate a base64url-encoded JWS protected header.
 pub fn parse_protected_header(protected_b64: &str) -> Result<JwsProtectedHeader, A2aError> {
+    parse_protected_header_with_keys(protected_b64).map(|(header, _keys)| header)
+}
+
+fn parse_protected_header_with_keys(
+    protected_b64: &str,
+) -> Result<(JwsProtectedHeader, BTreeSet<String>), A2aError> {
     if protected_b64.is_empty() || protected_b64.contains('=') {
         return Err(A2aError::signature(
             "JWS protected header must be non-empty unpadded base64url",
+        ));
+    }
+    let max_b64_len = max_unpadded_base64_len(MAX_PROTECTED_HEADER_BYTES);
+    if protected_b64.len() > max_b64_len {
+        return Err(A2aError::payload_too_large(
+            "JWS protected header exceeds maximum permitted size",
+            MAX_PROTECTED_HEADER_BYTES,
         ));
     }
     let decoded = URL_SAFE_NO_PAD.decode(protected_b64).map_err(|err| {
@@ -191,25 +227,36 @@ pub fn parse_protected_header(protected_b64: &str) -> Result<JwsProtectedHeader,
         ));
     };
 
+    // RFC 7515 Section 4.1.11: reject any critical (`crit`) header extensions since none are
+    // supported by this verifier.
+    if obj.contains_key("crit") {
+        return Err(A2aError::signature(
+            "JWS protected header contains unsupported `crit` critical extensions (RFC 7515 Section 4.1.11)",
+        ));
+    }
+
+    // RFC 7797 Section 3: reject unencoded payload (`b64: false`) or malformed non-boolean `b64`.
+    if let Some(b64_val) = obj.get("b64") {
+        if b64_val.as_bool() != Some(true) {
+            return Err(A2aError::signature(
+                "JWS protected header `b64: false` (RFC 7797 unencoded payload) is not supported",
+            ));
+        }
+    }
+
     let alg_str = obj
         .get("alg")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| A2aError::signature("JWS protected header missing string `alg`"))?;
     let alg = JwsAlgorithm::parse_strict(alg_str)?;
 
-    let kid_str = obj
+    let raw_kid = obj
         .get("kid")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|val| !val.is_empty())
         .ok_or_else(|| {
             A2aError::signature("JWS protected header missing non-empty string `kid`")
         })?;
-    if kid_str.len() > 256 || kid_str.chars().any(char::is_control) {
-        return Err(A2aError::signature(
-            "JWS protected header `kid` contains invalid characters or exceeds 256 bytes",
-        ));
-    }
+    let kid = validate_kid(raw_kid)?;
 
     let typ = match obj.get("typ") {
         None | Some(serde_json::Value::Null) => None,
@@ -234,12 +281,8 @@ pub fn parse_protected_header(protected_b64: &str) -> Result<JwsProtectedHeader,
         }
     };
 
-    Ok(JwsProtectedHeader {
-        alg,
-        typ,
-        kid: kid_str.to_owned(),
-        jku,
-    })
+    let keys: BTreeSet<String> = obj.keys().cloned().collect();
+    Ok((JwsProtectedHeader { alg, typ, kid, jku }, keys))
 }
 
 /// Verify all signatures on a typed [`AgentCard`] against `key_store` and `policy`.
@@ -276,6 +319,17 @@ fn verify_signatures_over_canonical(
 ) -> Result<VerificationReport, A2aError> {
     if signatures.is_empty() {
         return Err(A2aError::signature("AgentCard contains no JWS signatures"));
+    }
+    if signatures.len() > MAX_CARD_SIGNATURES {
+        return Err(A2aError::payload_too_large(
+            "AgentCard exceeds maximum permitted number of JWS signatures",
+            MAX_CARD_SIGNATURES,
+        ));
+    }
+    if policy.allowed_algorithms.is_empty() {
+        return Err(A2aError::signature(
+            "verification policy `allowed_algorithms` must not be empty",
+        ));
     }
 
     let payload_b64 = URL_SAFE_NO_PAD.encode(canonical_payload.as_bytes());
@@ -315,9 +369,23 @@ fn verify_single_signature(
     key_store: &KeyStore,
     policy: &VerificationPolicy,
 ) -> Result<VerifiedSignature, (Option<String>, String)> {
-    let header =
-        parse_protected_header(&sig_obj.protected).map_err(|err| (None, err.public_message()))?;
+    let (header, protected_keys) = parse_protected_header_with_keys(&sig_obj.protected)
+        .map_err(|err| (None, err.public_message()))?;
     let kid = Some(header.kid.clone());
+
+    // RFC 7515 Section 7.2.1: protected and unprotected header parameter names MUST be disjoint.
+    if let Some(unprotected) = &sig_obj.header {
+        for key in unprotected.keys() {
+            if protected_keys.contains(key) {
+                return Err((
+                    kid,
+                    format!(
+                        "JWS protected and unprotected headers share duplicate parameter `{key}` (RFC 7515 Section 7.2.1)"
+                    ),
+                ));
+            }
+        }
+    }
 
     if policy.require_jose_typ_if_present {
         if let Some(typ) = &header.typ {
@@ -330,7 +398,7 @@ fn verify_single_signature(
         }
     }
 
-    if !policy.allowed_algorithms.is_empty() && !policy.allowed_algorithms.contains(&header.alg) {
+    if !policy.allowed_algorithms.contains(&header.alg) {
         return Err((
             kid,
             format!(
@@ -344,6 +412,13 @@ fn verify_single_signature(
         return Err((
             kid,
             "JWS signature must be non-empty unpadded base64url".to_owned(),
+        ));
+    }
+    let max_sig_b64 = max_unpadded_base64_len(MAX_SIGNATURE_BYTES);
+    if sig_obj.signature.len() > max_sig_b64 {
+        return Err((
+            kid,
+            "JWS signature exceeds maximum permitted length".to_owned(),
         ));
     }
     let sig_bytes = URL_SAFE_NO_PAD.decode(&sig_obj.signature).map_err(|err| {
@@ -413,6 +488,11 @@ fn verify_raw_signature(
             }
             let sig = p256::ecdsa::Signature::from_slice(sig_bytes)
                 .map_err(|_err| A2aError::signature("malformed ES256 signature bytes"))?;
+            if sig.normalize_s().is_some() {
+                return Err(A2aError::signature(
+                    "ES256 JWS signature rejected due to non-canonical high-S value",
+                ));
+            }
             p256::ecdsa::signature::Verifier::verify(verifying, signing_input, &sig)
                 .map_err(|_err| A2aError::signature("ES256 cryptographic signature mismatch"))
         }
@@ -428,16 +508,22 @@ fn verify_raw_signature(
     }
 }
 
+const fn max_unpadded_base64_len(max_decoded_bytes: usize) -> usize {
+    let full_groups = max_decoded_bytes / 3;
+    let rem = max_decoded_bytes % 3;
+    let rem_chars = match rem {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    full_groups.saturating_mul(4).saturating_add(rem_chars)
+}
+
 fn validate_jku_url(raw: &str) -> Result<(), A2aError> {
-    let parsed = Url::parse(raw)
-        .map_err(|err| A2aError::signature(format!("invalid JWS `jku` URL: {err}")))?;
-    if parsed.scheme() != "https" {
-        return Err(A2aError::signature(
-            "JWS `jku` URL must use the `https` scheme",
-        ));
-    }
-    if parsed.host_str().is_none() {
-        return Err(A2aError::signature("JWS `jku` URL must contain a host"));
-    }
-    Ok(())
+    NetPolicy::strict()
+        .validate_url_syntax(raw, UrlPurpose::Jwks)
+        .map(|_url| ())
+        .map_err(|err| {
+            A2aError::signature(format!("invalid JWS `jku` URL: {}", err.public_message()))
+        })
 }
