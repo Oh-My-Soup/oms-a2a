@@ -250,14 +250,20 @@ impl TaskStore {
             status: canceled_status,
             metadata,
         };
-        drop(stored.events_tx.send(StreamResponse::StatusUpdate(event)));
+        let stream_event = StreamResponse::StatusUpdate(event);
+        drop(stored.events_tx.send(stream_event.clone()));
         let _prev = stored.progress_tx.send_replace(TurnProgress {
             turn_seq: stored.turn_seq,
             state: TaskState::Canceled,
             has_emitted_update: true,
         });
+        let push_configs: Vec<TaskPushNotificationConfig> =
+            stored.push_configs.values().cloned().collect();
+        let snapshot = stored.to_task(None, None);
+        drop(inner);
+        self.dispatch_push_event(push_configs, stream_event);
 
-        Ok(stored.to_task(None, None))
+        Ok(snapshot)
     }
 
     /// Create or replace a push notification configuration on an authorized task (Section 3.1.7).

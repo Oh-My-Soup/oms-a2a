@@ -60,6 +60,13 @@ impl TaskRuntime {
         &self.store
     }
 
+    /// Attach a [`crate::runtime::PushNotificationSink`] so task status updates, artifact updates,
+    /// and cancellations automatically trigger push notification webhook delivery.
+    pub fn with_push_sink(self, sink: Arc<dyn crate::runtime::PushNotificationSink>) -> Self {
+        self.store.set_push_sink(Some(sink));
+        self
+    }
+
     /// Validate that `requested_extensions` includes every extension marked `required: true` in
     /// the public [`AgentCard`] (Section 3.3.4 & Section 4.6.3).
     pub fn validate_required_extensions(

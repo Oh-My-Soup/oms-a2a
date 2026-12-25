@@ -18,19 +18,46 @@
 //!   verification (`EdDSA`, `ES256`, `RS256`).
 //! - [`runtime`]: Stateful multi-tenant task runtime with fail-closed `CallerIdentity` scoping,
 //!   `A2aExecutor` async trait, bounded storage, `messageId` idempotency, cursor-paginated
-//!   `ListTasks`, streaming broadcast fan-out, and cancellation propagation.
+//!   `ListTasks`, streaming broadcast fan-out, push notification hooks, and cancellation
+//!   propagation.
+//! - [`net_policy`]: Fail-closed SSRF guard, DNS resolution with `SocketAddr` pinning, redirect
+//!   validation, and `A2A-Version` / `A2A-Extensions` header negotiation.
+//! - [`auth`]: Outbound authentication (API Key, Bearer, Basic, OAuth 2.0 Client Credentials,
+//!   Authorization Code + PKCE, Device Code, OIDC Discovery, brokered headers), inbound
+//!   constant-time verifiers (API Key, Bearer, JWT/JWKS, Basic, mTLS), TLS 1.3/mTLS builders, and
+//!   bounded per-caller token-bucket rate limiting.
+//! - [`transport`]: Shared SSRF-pinned HTTP/1.1 + HTTP/2 + TLS/mTLS transport client.
+//! - [`server`]: Multi-binding A2A server (Discovery, JSON-RPC 2.0, HTTP+JSON/REST, gRPC/HTTP2).
+//! - [`client`]: Multi-binding A2A client with `ETag` discovery caching, JWS verification, and
+//!   Section 8.3.2 interface selection + fallback.
+//! - [`push`]: SSRF-safe push notification webhook sender with retries & circuit breaker, plus
+//!   hardened constant-time webhook receiver with allowlisting and idempotency deduplication.
+//! - [`bridge`]: Fail-closed External-Network <-> OMS Mesh gateway bridge and outbound external
+//!   A2A peer federation registry.
+//! - [`tool`]: OMS Slot 3 [`oms_sdk::Tool`] (`name: "a2a"`) exposing A2A operations under explicit
+//!   `NetworkConnect` capability mediation.
+//! - [`cli`]: Standalone `oms-a2a` CLI binary implementation.
 
 #![forbid(unsafe_code)]
 #![warn(clippy::arithmetic_side_effects)]
 
+pub mod auth;
+pub mod bridge;
+pub mod cli;
+pub mod client;
 pub mod compat;
 pub mod error;
 #[cfg(feature = "mesh-bridge")]
 pub mod mesh_bridge;
 pub mod model;
+pub mod net_policy;
 pub mod proto;
+pub mod push;
 pub mod runtime;
+pub mod server;
 pub mod signing;
+pub mod tool;
+pub mod transport;
 
 /// Canonical A2A HTTP media type (`application/a2a+json`, Section 14.1.1).
 pub const MEDIA_TYPE_A2A_JSON: &str = "application/a2a+json";

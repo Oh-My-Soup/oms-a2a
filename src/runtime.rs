@@ -14,5 +14,5 @@ pub use executor::{
 };
 pub use store::{
     DEFAULT_LIST_TASKS_PAGE_SIZE, MAX_LIST_TASKS_PAGE_SIZE, MIN_LIST_TASKS_PAGE_SIZE,
-    RuntimeLimits, TaskStore,
+    PushNotificationSink, RuntimeLimits, TaskStore,
 };

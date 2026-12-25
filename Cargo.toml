@@ -7,6 +7,10 @@ license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-a2a"
 description = "Full-specification Agent2Agent (A2A) Protocol v1.0.1 + v0.3.0 interoperability crate for OMS agents and meshes"
 
+[[bin]]
+name = "oms-a2a"
+path = "src/main.rs"
+
 [features]
 default = ["mesh-bridge"]
 mesh-bridge = ["dep:oms-mesh"]
@@ -14,13 +18,16 @@ mesh-bridge = ["dep:oms-mesh"]
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
+futures-util = "0.3"
 hmac = "0.12"
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
-hyper = "1"
-hyper-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "tokio"] }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-mesh = { path = "../oms-mesh/crates/oms-mesh", optional = true }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
@@ -28,11 +35,14 @@ oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8", "std"] }
+percent-encoding = "2"
 pkcs8 = { version = "0.10", features = ["pem"] }
 prost = "0.14"
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rsa = { version = "0.9", features = ["sha2"] }
 rustls = "0.23"
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = { version = "0.10", features = ["oid"] }
@@ -44,16 +54,19 @@ tokio = { version = "1", features = [
     "net",
     "rt",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }
 tokio-rustls = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-rand = "0.8"
+rcgen = "0.14"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 

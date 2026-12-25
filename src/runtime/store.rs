@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -181,10 +181,18 @@ pub(crate) enum TurnPreparation {
     Prepared(Box<PreparedTurn>),
 }
 
+/// Asynchronous hook notified whenever a task emits a status update, artifact update, or
+/// cancellation and has one or more registered [`TaskPushNotificationConfig`] webhooks.
+pub trait PushNotificationSink: Send + Sync + 'static {
+    /// Enqueue webhook delivery for `event` across all `configs` (must be non-blocking).
+    fn notify(&self, configs: Vec<TaskPushNotificationConfig>, event: StreamResponse);
+}
+
 /// Thread-safe, bounded, multi-tenant A2A task & push-notification store.
 pub struct TaskStore {
     pub(crate) limits: RuntimeLimits,
     inner: Mutex<StoreInner>,
+    push_sink: Mutex<Option<Arc<dyn PushNotificationSink>>>,
 }
 
 impl TaskStore {
@@ -198,6 +206,29 @@ impl TaskStore {
                 idempotency: HashMap::new(),
                 idempotency_order: VecDeque::new(),
             }),
+            push_sink: Mutex::new(None),
+        }
+    }
+
+    /// Install an optional [`PushNotificationSink`] invoked on task status/artifact updates and
+    /// cancellations.
+    pub fn set_push_sink(&self, sink: Option<Arc<dyn PushNotificationSink>>) {
+        if let Ok(mut guard) = self.push_sink.lock() {
+            *guard = sink;
+        }
+    }
+
+    pub(crate) fn dispatch_push_event(
+        &self,
+        configs: Vec<TaskPushNotificationConfig>,
+        event: StreamResponse,
+    ) {
+        if configs.is_empty() {
+            return;
+        }
+        let sink = self.push_sink.lock().ok().and_then(|guard| guard.clone());
+        if let Some(active) = sink {
+            active.notify(configs, event);
         }
     }
 
@@ -557,16 +588,17 @@ impl TaskStore {
             metadata,
         };
 
-        drop(
-            stored
-                .events_tx
-                .send(StreamResponse::StatusUpdate(event.clone())),
-        );
+        let stream_event = StreamResponse::StatusUpdate(event.clone());
+        drop(stored.events_tx.send(stream_event.clone()));
         let _prev = stored.progress_tx.send_replace(TurnProgress {
             turn_seq: stored.turn_seq.max(turn_seq),
             state,
             has_emitted_update: true,
         });
+        let push_configs: Vec<TaskPushNotificationConfig> =
+            stored.push_configs.values().cloned().collect();
+        drop(inner);
+        self.dispatch_push_event(push_configs, stream_event);
 
         Ok(event)
     }
@@ -665,16 +697,17 @@ impl TaskStore {
             metadata,
         };
 
-        drop(
-            stored
-                .events_tx
-                .send(StreamResponse::ArtifactUpdate(event.clone())),
-        );
+        let stream_event = StreamResponse::ArtifactUpdate(event.clone());
+        drop(stored.events_tx.send(stream_event.clone()));
         let _prev = stored.progress_tx.send_replace(TurnProgress {
             turn_seq: stored.turn_seq.max(turn_seq),
             state: stored.status.state,
             has_emitted_update: true,
         });
+        let push_configs: Vec<TaskPushNotificationConfig> =
+            stored.push_configs.values().cloned().collect();
+        drop(inner);
+        self.dispatch_push_event(push_configs, stream_event);
 
         Ok(event)
     }
