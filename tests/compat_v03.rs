@@ -177,7 +177,11 @@ fn v03_parts_enums_and_messages_convert_bidirectionally() {
     assert_eq!(v1_parts[4].content, PartContent::Data(json!({"k": 1})));
 
     // Converting back to v0.3 emits `kind` discriminators cleanly.
-    let v03_roundtrip: Vec<V03Part> = v1_parts.iter().map(V03Part::from).collect();
+    let v03_roundtrip: Vec<V03Part> = v1_parts
+        .iter()
+        .map(V03Part::try_from)
+        .collect::<Result<_, _>>()
+        .unwrap();
     let rt_json = serde_json::to_value(&v03_roundtrip).unwrap();
     assert_eq!(rt_json[0]["kind"], json!("text"));
     assert_eq!(rt_json[1]["kind"], json!("file"));
@@ -384,13 +388,19 @@ fn v03_and_v1_jsonrpc_methods_and_a2a_version_header_negotiate_bidirectionally()
         ProtocolVersion::V1_0
     );
 
-    // Unsupported or patch-level version string returns VersionNotSupportedError.
+    // Patch versions MUST be ignored per Section 3.6 (`1.0.1` -> `1.0`, `0.3.0` -> `0.3`).
+    assert_eq!(
+        ProtocolVersion::negotiate(Some("1.0.1"), &both).unwrap(),
+        ProtocolVersion::V1_0
+    );
+    assert_eq!(
+        ProtocolVersion::negotiate(Some("0.3.0"), &both).unwrap(),
+        ProtocolVersion::V0_3
+    );
+
+    // Unsupported version returns VersionNotSupportedError.
     assert!(matches!(
         ProtocolVersion::negotiate(Some("0.5"), &both),
-        Err(A2aError::VersionNotSupported { .. })
-    ));
-    assert!(matches!(
-        ProtocolVersion::negotiate(Some("1.0.1"), &both),
         Err(A2aError::VersionNotSupported { .. })
     ));
     assert!(matches!(

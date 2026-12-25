@@ -280,6 +280,7 @@ async fn discovery_serves_v1_card_etag_304_v03_fallback_and_jws_signature_verifi
             trusted_keys,
             policy: VerificationPolicy::default(),
             allow_jku_fetch: false,
+            allowed_jku_origins: Vec::new(),
         },
         ..A2aClientConfig::default()
     })
@@ -430,14 +431,17 @@ async fn all_eleven_operations_succeed_and_are_equivalent_across_jsonrpc_rest_an
         security_requirements: Vec::new(),
     });
 
-    let runtime = Arc::new(TaskRuntime::new(
-        public_card,
-        Some(extended_card),
-        Arc::new(MultiModeExecutor {
-            release_gate: Arc::clone(&release_gate),
-        }),
-        RuntimeLimits::default(),
-    ));
+    let runtime = Arc::new(
+        TaskRuntime::new(
+            public_card,
+            Some(extended_card),
+            Arc::new(MultiModeExecutor {
+                release_gate: Arc::clone(&release_gate),
+            }),
+            RuntimeLimits::default(),
+        )
+        .with_net_policy(NetPolicy::insecure_loopback_for_tests()),
+    );
     let auth = Arc::new(BearerTokenAuthenticator::default().with_token(token.clone(), caller));
     let server = A2aServer::new(
         runtime,
@@ -839,14 +843,17 @@ async fn v03_legacy_client_interoperates_with_v1_server_and_interface_fallback_w
     let mut ext_card = public_card.clone();
     ext_card.name = "Extended V03 Interop Agent".to_owned();
 
-    let runtime = Arc::new(TaskRuntime::new(
-        public_card,
-        Some(ext_card),
-        Arc::new(MultiModeExecutor {
-            release_gate: Arc::clone(&release_gate),
-        }),
-        RuntimeLimits::default(),
-    ));
+    let runtime = Arc::new(
+        TaskRuntime::new(
+            public_card,
+            Some(ext_card),
+            Arc::new(MultiModeExecutor {
+                release_gate: Arc::clone(&release_gate),
+            }),
+            RuntimeLimits::default(),
+        )
+        .with_net_policy(NetPolicy::insecure_loopback_for_tests()),
+    );
     let auth = Arc::new(BearerTokenAuthenticator::default().with_token(token.clone(), caller));
     let server = A2aServer::new(
         runtime,

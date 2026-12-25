@@ -227,19 +227,18 @@ fn a2a_version_and_extensions_headers_enforce_negotiation_and_required_extension
     let mut headers = HeaderMap::new();
     headers.insert(HEADER_A2A_VERSION, HeaderValue::from_static("1.0"));
     assert_eq!(
-        negotiate_a2a_version_headers(&headers, &supported, ProtocolVersion::V1_0).unwrap(),
+        negotiate_a2a_version_headers(&headers, &supported).unwrap(),
         ProtocolVersion::V1_0
     );
 
     headers.insert(HEADER_A2A_VERSION, HeaderValue::from_static("0.3"));
     assert_eq!(
-        negotiate_a2a_version_headers(&headers, &supported, ProtocolVersion::V1_0).unwrap(),
+        negotiate_a2a_version_headers(&headers, &supported).unwrap(),
         ProtocolVersion::V0_3
     );
 
     headers.insert(HEADER_A2A_VERSION, HeaderValue::from_static("2.0"));
-    let err =
-        negotiate_a2a_version_headers(&headers, &supported, ProtocolVersion::V1_0).unwrap_err();
+    let err = negotiate_a2a_version_headers(&headers, &supported).unwrap_err();
     assert_eq!(err.jsonrpc_code(), -32_009);
 
     let req_ext = ExtensionUri::new("https://oms.example.com/ext/audit/v1").unwrap();
@@ -1003,7 +1002,7 @@ async fn tls13_and_mutual_tls_handshake_hsts_and_client_cert_identity_work_acros
         let msg = task.status.message.unwrap();
         assert_eq!(
             format!("{:?}", msg.parts[0].content),
-            "Text(\"hello spiffe://oms.local/agent/alpha\")"
+            "Text(\"hello mtls:uri:spiffe://oms.local/agent/alpha\")"
         );
     }
 

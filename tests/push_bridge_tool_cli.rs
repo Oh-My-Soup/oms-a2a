@@ -351,6 +351,7 @@ async fn push_notifications_deliver_verify_dedupe_reject_ssrf_and_trip_circuit_b
         Arc::new(SimpleWorkExecutor),
         RuntimeLimits::default(),
     )
+    .with_net_policy(NetPolicy::insecure_loopback_for_tests())
     .with_push_sink(Arc::new(clean_sender));
 
     let caller = CallerIdentity::new("push-caller", None, ["tasks:*"], "Bearer").unwrap();
@@ -856,12 +857,15 @@ async fn a2a_client_tool_and_cli_execute_against_live_server_and_block_ssrf() {
     let mut ext_card = card.clone();
     ext_card.name = "Extended Tool & CLI Agent".to_owned();
 
-    let runtime = Arc::new(TaskRuntime::new(
-        card,
-        Some(ext_card),
-        Arc::new(SimpleWorkExecutor),
-        RuntimeLimits::default(),
-    ));
+    let runtime = Arc::new(
+        TaskRuntime::new(
+            card,
+            Some(ext_card),
+            Arc::new(SimpleWorkExecutor),
+            RuntimeLimits::default(),
+        )
+        .with_net_policy(NetPolicy::insecure_loopback_for_tests()),
+    );
     let server = A2aServer::new(
         runtime,
         Arc::new(BearerTokenAuthenticator::default().with_token(token.clone(), caller)),
