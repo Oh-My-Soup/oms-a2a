@@ -235,12 +235,25 @@ impl PushWebhookReceiver {
         }
 
         let headers = req.headers();
+        let Ok(notification_token_hdr) =
+            single_trimmed_header(headers, HEADER_A2A_NOTIFICATION_TOKEN)
+        else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"duplicate or invalid notification token header"}"#,
+                None,
+            );
+        };
+        let Ok(auth_header_val) = single_trimmed_header(headers, header::AUTHORIZATION) else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"duplicate or invalid webhook Authorization header"}"#,
+                None,
+            );
+        };
+
         if let Some(expected_token) = &self.config.expected_token {
-            let provided = headers
-                .get(HEADER_A2A_NOTIFICATION_TOKEN)
-                .and_then(|val| val.to_str().ok())
-                .map(str::trim);
-            match provided {
+            match notification_token_hdr {
                 Some(tok) if constant_time_eq_str(tok, expected_token.expose_secret()) => {}
                 _ => {
                     return json_response(
@@ -253,17 +266,13 @@ impl PushWebhookReceiver {
         }
 
         if let Some(expected_auth) = &self.config.expected_auth {
-            let provided = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|val| val.to_str().ok())
-                .map(str::trim);
             let expected_full = match &expected_auth.credentials {
                 Some(creds) if !creds.is_empty() => {
                     format!("{} {}", expected_auth.scheme.trim(), creds.expose_secret())
                 }
                 _ => expected_auth.scheme.trim().to_owned(),
             };
-            match provided {
+            match auth_header_val {
                 Some(auth_hdr) if verify_auth_header_ct(auth_hdr, &expected_full) => {}
                 _ => {
                     return json_response(
@@ -472,6 +481,21 @@ impl Drop for BoundPushReceiver {
         }
         self.task.abort();
     }
+}
+
+fn single_trimmed_header<'a>(
+    headers: &'a http::HeaderMap,
+    name: impl header::AsHeaderName,
+) -> Result<Option<&'a str>, &'static str> {
+    let mut found: Option<&'a str> = None;
+    for val in headers.get_all(name) {
+        if found.is_some() {
+            return Err("duplicate header");
+        }
+        let text = val.to_str().map_err(|_| "non-ascii header")?;
+        found = Some(text.trim());
+    }
+    Ok(found)
 }
 
 fn verify_auth_header_ct(provided: &str, expected: &str) -> bool {

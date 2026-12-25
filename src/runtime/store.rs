@@ -233,8 +233,7 @@ impl TaskStore {
         }
 
         if let Some(task_id) = &message.task_id {
-            let seq = Self::next_sequence(&mut inner);
-            let Some(stored) = inner.tasks.get_mut(task_id) else {
+            let Some(stored) = inner.tasks.get(task_id) else {
                 return Err(A2aError::task_not_found(task_id.as_str()));
             };
             caller.authorize_task_owner(
@@ -265,8 +264,9 @@ impl TaskStore {
                 }
             }
 
-            // Honor inline push notification config on continuations too.
-            if let Some(cfg) = initial_push_config {
+            // Pre-validate inline push config capacity BEFORE acquiring the execution permit or
+            // mutating any task state.
+            let pending_push_config = if let Some(cfg) = initial_push_config {
                 let config_id = cfg.id.clone().unwrap_or_else(PushConfigId::generate);
                 if !stored.push_configs.contains_key(&config_id)
                     && stored.push_configs.len() >= self.limits.max_push_configs_per_task
@@ -283,6 +283,26 @@ impl TaskStore {
                 stored_cfg.id = Some(config_id.clone());
                 stored_cfg.task_id = Some(task_id.clone());
                 stored_cfg.tenant = caller.tenant().cloned();
+                Some((config_id, stored_cfg))
+            } else {
+                None
+            };
+
+            // Acquire the execution permit BEFORE mutating continuation history, turn_seq, push
+            // configs, or idempotency so a 429 saturation error leaves continuation state clean
+            // and retryable with the same messageId.
+            let Ok(exec_permit) = Arc::clone(params.execution_semaphore).try_acquire_owned() else {
+                return Err(A2aError::RateLimited {
+                    message: "runtime reached maximum concurrent task executions".to_owned(),
+                    retry_after_secs: Some(1),
+                });
+            };
+
+            let seq = Self::next_sequence(&mut inner);
+            let Some(stored) = inner.tasks.get_mut(task_id) else {
+                return Err(A2aError::task_not_found(task_id.as_str()));
+            };
+            if let Some((config_id, stored_cfg)) = pending_push_config {
                 stored.push_configs.insert(config_id, stored_cfg);
             }
 
@@ -337,9 +357,18 @@ impl TaskStore {
                 events_rx,
                 progress_rx,
                 cancel_rx,
+                exec_permit,
                 is_continuation: true,
             })));
         }
+
+        // Acquire the execution permit BEFORE evicting terminal tasks or inserting a new task.
+        let Ok(exec_permit) = Arc::clone(params.execution_semaphore).try_acquire_owned() else {
+            return Err(A2aError::RateLimited {
+                message: "runtime reached maximum concurrent task executions".to_owned(),
+                retry_after_secs: Some(1),
+            });
+        };
 
         // Enforce per-tenant quota with terminal-task eviction first, then global capacity.
         self.ensure_capacity_for_new_task(&mut inner, caller.tenant())?;
@@ -427,6 +456,7 @@ impl TaskStore {
             events_rx,
             progress_rx,
             cancel_rx,
+            exec_permit,
             is_continuation: false,
         })))
     }

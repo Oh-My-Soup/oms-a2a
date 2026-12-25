@@ -278,14 +278,57 @@ pub(crate) fn to_json_value<T: serde::Serialize>(val: &T) -> Result<serde_json::
         .map_err(|err| A2aError::codec(format!("failed serializing tool result JSON: {err}")))
 }
 
+const TRUNCATION_SUFFIX: &str = "\n...<truncated>";
+
 pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();
     }
-    let mut end = max_bytes;
+    if max_bytes <= TRUNCATION_SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !input.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        return input.get(..end).unwrap_or("").to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(TRUNCATION_SUFFIX.len());
     while end > 0 && !input.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
     let prefix = input.get(..end).unwrap_or("");
-    format!("{prefix}\n...<truncated>")
+    format!("{prefix}{TRUNCATION_SUFFIX}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TRUNCATION_SUFFIX, truncate_utf8};
+
+    #[test]
+    fn truncate_utf8_respects_exact_byte_budget_across_ascii_and_multibyte() {
+        let ascii = "abcdefghij".repeat(20);
+        let multibyte = "é🚀hello".repeat(30);
+
+        for budget in [0, 1, 2, 3, 4, 10, 14, 15, 16, 17, 20, 64, 1_024] {
+            let out_ascii = truncate_utf8(&ascii, budget);
+            assert!(
+                out_ascii.len() <= budget,
+                "ASCII output {} exceeded budget {budget}",
+                out_ascii.len()
+            );
+
+            let out_multi = truncate_utf8(&multibyte, budget);
+            assert!(
+                out_multi.len() <= budget,
+                "UTF-8 output {} exceeded budget {budget}",
+                out_multi.len()
+            );
+            if budget > TRUNCATION_SUFFIX.len() && multibyte.len() > budget {
+                assert!(out_multi.ends_with(TRUNCATION_SUFFIX));
+            }
+        }
+
+        // Inputs already within budget are returned verbatim without appending the suffix.
+        assert_eq!(truncate_utf8("exact-15-bytes!", 15), "exact-15-bytes!");
+        assert_eq!(truncate_utf8("short", 100), "short");
+    }
 }

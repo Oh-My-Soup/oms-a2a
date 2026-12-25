@@ -213,6 +213,11 @@ impl OAuth2ClientCredentialsProvider {
         }
     }
 
+    /// Borrow the configured OAuth 2.0 token endpoint URL.
+    pub fn token_url(&self) -> &str {
+        &self.token_url
+    }
+
     /// Obtain a valid access token, refreshing through `client` when empty or near expiry.
     pub async fn access_token(&self, client: &PinnedHttpClient) -> Result<SecretString, A2aError> {
         validate_oauth_client_id(&self.client_id)?;

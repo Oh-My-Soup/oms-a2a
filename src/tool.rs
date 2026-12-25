@@ -20,6 +20,7 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 use crate::{
+    auth::OutboundAuth,
     client::{
         A2aClient, A2aClientConfig, SelectedInterface,
         discovery::{CardVerificationConfig, CardVerificationMode, fetch_jwks},
@@ -630,6 +631,23 @@ impl Tool for A2aClientTool {
                     caps.push(CapabilitySpec::NetworkConnect {
                         origin,
                         protocol: url_to_network_protocol(&parsed_jku),
+                        redirect_policy: ContractRedirectPolicy::DenyAll,
+                    });
+                }
+            }
+        }
+
+        if !matches!(input.operation.as_str(), "discover" | "verify_card") {
+            if let OutboundAuth::OAuth2ClientCredentials(provider) = &self.client.config().auth {
+                let parsed_token_url = policy
+                    .validate_url_syntax(provider.token_url(), UrlPurpose::OAuthMetadata)
+                    .map_err(|err| SdkError::CapabilityDenied(err.public_message()))?;
+                let token_origin = canonical_origin(&parsed_token_url);
+                if !declared_origins.contains(&token_origin) {
+                    declared_origins.push(token_origin.clone());
+                    caps.push(CapabilitySpec::NetworkConnect {
+                        origin: token_origin,
+                        protocol: url_to_network_protocol(&parsed_token_url),
                         redirect_policy: ContractRedirectPolicy::DenyAll,
                     });
                 }

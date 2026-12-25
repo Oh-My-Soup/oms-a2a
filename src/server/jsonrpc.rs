@@ -21,6 +21,7 @@ use crate::{
         GetTaskPushNotificationConfigRequest, GetTaskRequest,
         ListTaskPushNotificationConfigsRequest, ListTasksRequest, PushConfigId, SendMessageRequest,
         SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TenantId,
+        serde_helpers::deserialize_opt_id,
     },
     net_policy::{
         activated_extensions_header, negotiate_a2a_version, parse_a2a_extensions_headers,
@@ -119,6 +120,26 @@ pub(crate) async fn handle_jsonrpc_request(
             Err(err) => return jsonrpc_error_response(&req_id, &err, hsts_value),
         };
 
+    if !state.config.supported_versions.contains(&method_version) {
+        let supported: Vec<String> = state
+            .config
+            .supported_versions
+            .iter()
+            .map(|ver| ver.as_str().to_owned())
+            .collect();
+        let err = A2aError::version_not_supported(method_version.as_str(), supported);
+        return jsonrpc_error_response(&req_id, &err, hsts_value);
+    }
+
+    if method_version != negotiated_version {
+        let err = A2aError::MethodNotFound {
+            method: format!(
+                "{method_name} (requires A2A-Version {method_version}, negotiated {negotiated_version})"
+            ),
+        };
+        return jsonrpc_error_response(&req_id, &err, hsts_value);
+    }
+
     let requested_extensions = match parse_a2a_extensions_headers(headers) {
         Ok(exts) => exts,
         Err(err) => return jsonrpc_error_response(&req_id, &err, hsts_value),
@@ -133,8 +154,7 @@ pub(crate) async fn handle_jsonrpc_request(
         activated_extensions_header(state.runtime.agent_card(), &requested_extensions);
     let activated_ext_ref = activated_ext.as_deref();
 
-    let use_v03_wire =
-        method_version == ProtocolVersion::V0_3 || negotiated_version == ProtocolVersion::V0_3;
+    let use_v03_wire = negotiated_version == ProtocolVersion::V0_3;
     let params = raw_req
         .params
         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -399,6 +419,7 @@ async fn dispatch_create_push_config(
 #[serde(rename_all = "camelCase")]
 struct V03GetOrDeletePushParams {
     id: TaskId,
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
     push_notification_config_id: Option<PushConfigId>,
 }
 

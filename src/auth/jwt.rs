@@ -99,7 +99,9 @@ impl Default for JwtValidationConfig {
 
 struct CachedJwksState {
     store: Option<KeyStore>,
-    fetched_at: Instant,
+    store_fetched_at: Option<Instant>,
+    last_refresh_attempt: Instant,
+    last_refresh_failed: bool,
 }
 
 /// RFC 7519 JWT Bearer authenticator verifying `EdDSA`, `ES256`, and `RS256` signatures via static
@@ -185,7 +187,7 @@ impl JwtAuthenticator {
         }
 
         let fetch_result = fetch_remote_jwks_store(remote).await;
-        let fetched_at = Instant::now();
+        let attempt_at = Instant::now();
 
         match fetch_result {
             Ok(store) => {
@@ -201,17 +203,26 @@ impl JwtAuthenticator {
                 let mut write_guard = self.cached_remote.write().await;
                 *write_guard = Some(CachedJwksState {
                     store: Some(store),
-                    fetched_at,
+                    store_fetched_at: Some(attempt_at),
+                    last_refresh_attempt: attempt_at,
+                    last_refresh_failed: false,
                 });
                 lookup
             }
             Err(err) => {
-                // Record failed refresh timestamp to enforce cooldown on upstream JWKS outages.
+                // Record failed refresh timestamp to enforce cooldown on upstream JWKS outages
+                // WITHOUT overwriting `store_fetched_at` so stale keys never get their TTL
+                // extended by a failing refresh.
                 let mut write_guard = self.cached_remote.write().await;
-                let existing_store = write_guard.as_ref().and_then(|state| state.store.clone());
+                let (existing_store, existing_fetched_at) =
+                    write_guard.as_ref().map_or((None, None), |state| {
+                        (state.store.clone(), state.store_fetched_at)
+                    });
                 *write_guard = Some(CachedJwksState {
                     store: existing_store,
-                    fetched_at,
+                    store_fetched_at: existing_fetched_at,
+                    last_refresh_attempt: attempt_at,
+                    last_refresh_failed: true,
                 });
                 Err(self.unauth(&err.public_message()))
             }
@@ -226,15 +237,43 @@ impl JwtAuthenticator {
     ) -> Option<Result<PublicSigningKey, A2aError>> {
         let guard = self.cached_remote.read().await;
         let state = guard.as_ref()?;
-        let elapsed = state.fetched_at.elapsed();
-        if elapsed < cache_ttl {
+        let store_fresh = state
+            .store_fetched_at
+            .is_some_and(|fetched_at| fetched_at.elapsed() < cache_ttl);
+        let elapsed_since_attempt = state.last_refresh_attempt.elapsed();
+
+        if store_fresh {
             if let Some(store) = &state.store {
                 if let Some(entry) = store.get(kid) {
                     return Some(entry.check_active(now).map(|()| entry.key.clone()));
                 }
             }
+            // Store is still within `cache_ttl` and does not contain `kid`: suppress unknown-`kid`
+            // refresh stampedes until `refresh_cooldown` elapses.
+            if elapsed_since_attempt < self.refresh_cooldown {
+                return Some(Err(
+                    self.unauth(&format!("JWT `kid` `{kid}` not found in cached JWKS"))
+                ));
+            }
+            return None;
         }
-        if elapsed < self.refresh_cooldown {
+
+        // Cached store is absent or expired past `cache_ttl`. Allow an immediate TTL refresh
+        // unless a recent refresh attempt *failed* within `refresh_cooldown` (upstream outage
+        // backoff), never rejecting a known active key solely because `cache_ttl < refresh_cooldown`.
+        if state.last_refresh_failed && elapsed_since_attempt < self.refresh_cooldown {
+            return Some(Err(self.unauth(
+                "remote JWKS refresh is in cooldown after a recent failure",
+            )));
+        }
+
+        // Guard against unknown-`kid` storms even when `cache_ttl` is shorter than
+        // `refresh_cooldown`.
+        let known_in_expired_store = state
+            .store
+            .as_ref()
+            .is_some_and(|store| store.get(kid).is_some());
+        if !known_in_expired_store && elapsed_since_attempt < self.refresh_cooldown {
             return Some(Err(
                 self.unauth(&format!("JWT `kid` `{kid}` not found in cached JWKS"))
             ));

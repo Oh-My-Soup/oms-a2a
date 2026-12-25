@@ -296,11 +296,21 @@ pub fn normalize_protocol_version(raw: &str) -> String {
     }
 }
 
+/// Maximum cumulative expanded v1.0.1 `SecurityRequirement` entries produced across a v0.3.0
+/// Agent Card and its skills (bounds `4^N` multi-flow `OAuth2` Cartesian expansion per `CS-37`).
+pub const MAX_EXPANDED_SECURITY_REQUIREMENTS: usize = 256;
+
 fn v03_security_list_to_v1(
     items: Vec<BTreeMap<String, Vec<String>>>,
     expanded_schemes: &BTreeMap<String, Vec<String>>,
-) -> Vec<SecurityRequirement> {
-    let mut out = Vec::new();
+    remaining_budget: &mut usize,
+) -> Result<Vec<SecurityRequirement>, A2aError> {
+    if items.len() > *remaining_budget {
+        return Err(A2aError::codec(format!(
+            "v0.3.0 security requirements exceed maximum of {MAX_EXPANDED_SECURITY_REQUIREMENTS} expanded combinations"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
     for entry in items {
         let mut combinations: Vec<BTreeMap<String, StringList>> = vec![BTreeMap::new()];
         for (name, scopes) in entry {
@@ -308,7 +318,16 @@ fn v03_security_list_to_v1(
                 .get(&name)
                 .cloned()
                 .unwrap_or_else(|| vec![name]);
-            let mut next_combinations = Vec::new();
+            let next_len = combinations
+                .len()
+                .checked_mul(candidates.len())
+                .filter(|len| *len <= *remaining_budget)
+                .ok_or_else(|| {
+                    A2aError::codec(format!(
+                        "v0.3.0 security requirement expansion exceeds maximum of {MAX_EXPANDED_SECURITY_REQUIREMENTS} combinations"
+                    ))
+                })?;
+            let mut next_combinations = Vec::with_capacity(next_len);
             for base in &combinations {
                 for candidate in &candidates {
                     let mut extended = base.clone();
@@ -323,11 +342,18 @@ fn v03_security_list_to_v1(
             }
             combinations = next_combinations;
         }
+        *remaining_budget = remaining_budget
+            .checked_sub(combinations.len())
+            .ok_or_else(|| {
+                A2aError::codec(format!(
+                    "v0.3.0 security requirements exceed maximum of {MAX_EXPANDED_SECURITY_REQUIREMENTS} expanded combinations"
+                ))
+            })?;
         for schemes in combinations {
             out.push(SecurityRequirement { schemes });
         }
     }
-    out
+    Ok(out)
 }
 
 fn v1_security_list_to_v03(
@@ -560,20 +586,27 @@ pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
         }
     }
 
+    let mut remaining_budget = MAX_EXPANDED_SECURITY_REQUIREMENTS;
+    let security_requirements =
+        v03_security_list_to_v1(card.security, &expanded_map, &mut remaining_budget)?;
     let skills = card
         .skills
         .into_iter()
-        .map(|skill| AgentSkill {
-            id: skill.id,
-            name: skill.name,
-            description: skill.description,
-            tags: skill.tags,
-            examples: skill.examples,
-            input_modes: skill.input_modes,
-            output_modes: skill.output_modes,
-            security_requirements: v03_security_list_to_v1(skill.security, &expanded_map),
+        .map(|skill| {
+            let skill_security =
+                v03_security_list_to_v1(skill.security, &expanded_map, &mut remaining_budget)?;
+            Ok(AgentSkill {
+                id: skill.id,
+                name: skill.name,
+                description: skill.description,
+                tags: skill.tags,
+                examples: skill.examples,
+                input_modes: skill.input_modes,
+                output_modes: skill.output_modes,
+                security_requirements: skill_security,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, A2aError>>()?;
 
     Ok(AgentCard {
         name: card.name,
@@ -589,7 +622,7 @@ pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
             extended_agent_card: card.supports_authenticated_extended_card,
         },
         security_schemes,
-        security_requirements: v03_security_list_to_v1(card.security, &expanded_map),
+        security_requirements,
         default_input_modes: card.default_input_modes,
         default_output_modes: card.default_output_modes,
         skills,
@@ -752,7 +785,9 @@ pub fn parse_agent_card_any_version(
                 if let Ok(parsed) =
                     serde_json::from_value::<Vec<BTreeMap<String, Vec<String>>>>(legacy_sec.clone())
                 {
-                    card.security_requirements = v03_security_list_to_v1(parsed, &BTreeMap::new());
+                    let mut budget = MAX_EXPANDED_SECURITY_REQUIREMENTS;
+                    card.security_requirements =
+                        v03_security_list_to_v1(parsed, &BTreeMap::new(), &mut budget)?;
                 }
             }
         }

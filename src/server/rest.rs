@@ -18,7 +18,7 @@ use crate::{
         GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
         ListTaskPushNotificationConfigsRequest, ListTasksRequest, MetadataMap, PushConfigId,
         SendMessageRequest, SubscribeToTaskRequest, TaskId, TaskPushNotificationConfig, TaskState,
-        TenantId, Timestamp,
+        TenantId, Timestamp, serde_helpers::deserialize_opt_id,
     },
     net_policy::{
         activated_extensions_header, negotiate_a2a_version, parse_a2a_extensions_headers,
@@ -410,7 +410,7 @@ async fn parse_and_validate_send_request(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CancelTaskBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
     tenant: Option<TenantId>,
     #[serde(default)]
     metadata: Option<MetadataMap>,

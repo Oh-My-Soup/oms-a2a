@@ -1,10 +1,10 @@
 //! Core configuration, internal task storage structures, and pure helpers shared by
 //! [`crate::runtime::store`] and [`crate::runtime::store_query`].
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::{
     error::A2aError,
@@ -156,6 +156,7 @@ pub(crate) struct PrepareTurnParams<'a> {
     pub(crate) initial_push_config: Option<&'a TaskPushNotificationConfig>,
     pub(crate) metadata: Option<&'a MetadataMap>,
     pub(crate) history_length: Option<i32>,
+    pub(crate) execution_semaphore: &'a Arc<Semaphore>,
 }
 
 /// Prepared state returned when initiating or continuing a task execution turn.
@@ -168,6 +169,7 @@ pub(crate) struct PreparedTurn {
     pub(crate) events_rx: broadcast::Receiver<StreamResponse>,
     pub(crate) progress_rx: watch::Receiver<TurnProgress>,
     pub(crate) cancel_rx: watch::Receiver<bool>,
+    pub(crate) exec_permit: OwnedSemaphorePermit,
     pub(crate) is_continuation: bool,
 }
 

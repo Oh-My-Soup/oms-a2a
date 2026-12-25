@@ -135,6 +135,7 @@ impl TaskRuntime {
             initial_push_config: initial_push,
             metadata: request.metadata.as_ref(),
             history_length,
+            execution_semaphore: &self.execution_semaphore,
         })? {
             TurnPreparation::IdempotentReplay(replay) => match *replay {
                 IdempotentReplay::DirectMessage(msg) => {
@@ -164,19 +165,8 @@ impl TaskRuntime {
         let task_id = prepared.task_id.clone();
         let turn_seq = prepared.turn_seq;
         let is_continuation = prepared.is_continuation;
+        let exec_permit = prepared.exec_permit;
         let message_id = request.message.message_id.clone();
-
-        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).try_acquire_owned() else {
-            self.store.finish_execution_turn(&task_id);
-            if !is_continuation {
-                self.store
-                    .rollback_provisional_task(caller, &message_id, &task_id);
-            }
-            return Err(A2aError::RateLimited {
-                message: "runtime reached maximum concurrent task executions".to_owned(),
-                retry_after_secs: Some(1),
-            });
-        };
 
         let mut progress_rx = prepared.progress_rx;
         let initial_snapshot = prepared.initial_snapshot;
@@ -386,6 +376,7 @@ impl TaskRuntime {
             initial_push_config: initial_push,
             metadata: request.metadata.as_ref(),
             history_length,
+            execution_semaphore: &self.execution_semaphore,
         })? {
             TurnPreparation::IdempotentReplay(replay) => match *replay {
                 IdempotentReplay::DirectMessage(msg) => {
@@ -412,19 +403,8 @@ impl TaskRuntime {
         let task_id = prepared.task_id.clone();
         let turn_seq = prepared.turn_seq;
         let is_continuation = prepared.is_continuation;
+        let exec_permit = prepared.exec_permit;
         let message_id = request.message.message_id.clone();
-
-        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).try_acquire_owned() else {
-            self.store.finish_execution_turn(&task_id);
-            if !is_continuation {
-                self.store
-                    .rollback_provisional_task(caller, &message_id, &task_id);
-            }
-            return Err(A2aError::RateLimited {
-                message: "runtime reached maximum concurrent task executions".to_owned(),
-                retry_after_secs: Some(1),
-            });
-        };
 
         let initial_snapshot = prepared.initial_snapshot;
         let events_rx = prepared.events_rx;

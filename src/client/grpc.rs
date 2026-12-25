@@ -394,6 +394,9 @@ impl GrpcStreamReader {
                 return Ok(Some(decoded));
             }
             if self.done {
+                if !self.buf.is_empty() {
+                    return Err(A2aError::codec("truncated gRPC frame at end of stream"));
+                }
                 return Ok(None);
             }
 
@@ -427,6 +430,11 @@ impl GrpcStreamReader {
                                         "gRPC stream trailers missing required grpc-status header"
                                             .to_owned(),
                                 });
+                            }
+                            if !self.buf.is_empty() {
+                                return Err(A2aError::codec(
+                                    "truncated gRPC frame before stream trailers",
+                                ));
                             }
                         }
                     }
