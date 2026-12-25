@@ -76,7 +76,7 @@ pub enum ValidationError {
 }
 
 fn validate_opaque_id(kind: &'static str, raw: &str) -> Result<(), ValidationError> {
-    if raw.is_empty() {
+    if raw.trim().is_empty() {
         return Err(ValidationError::Empty { kind });
     }
     if raw.len() > MAX_IDENTIFIER_BYTES {
@@ -84,6 +84,12 @@ fn validate_opaque_id(kind: &'static str, raw: &str) -> Result<(), ValidationErr
             kind,
             max_bytes: MAX_IDENTIFIER_BYTES,
             actual_bytes: raw.len(),
+        });
+    }
+    if raw != raw.trim() {
+        return Err(ValidationError::InvalidCharacters {
+            kind,
+            reason: "leading or trailing whitespace is forbidden",
         });
     }
     if raw.bytes().any(|byte| byte == 0) {
@@ -102,6 +108,12 @@ fn validate_opaque_id(kind: &'static str, raw: &str) -> Result<(), ValidationErr
         return Err(ValidationError::InvalidCharacters {
             kind,
             reason: "path separators ('/' or '\\\\') are forbidden",
+        });
+    }
+    if raw.contains(['?', '#', '%', ':']) {
+        return Err(ValidationError::InvalidCharacters {
+            kind,
+            reason: "URL structural characters ('?', '#', '%', ':') are forbidden",
         });
     }
     if raw == "." || raw == ".." || raw.contains("..") {
@@ -256,10 +268,11 @@ impl ExtensionUri {
         }
         if text.bytes().any(|byte| byte == 0)
             || text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            || text.contains(',')
         {
             return Err(ValidationError::InvalidCharacters {
                 kind: "ExtensionUri",
-                reason: "control characters, null bytes, and whitespace are forbidden",
+                reason: "control characters, null bytes, whitespace, and ',' are forbidden",
             });
         }
         let parsed = Url::parse(&text).map_err(|err| ValidationError::InvalidUri {
@@ -416,11 +429,18 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-/// Redact credentials, query parameters, and fragments from a URL string for safe `Debug` logging.
+/// Redact credentials, query parameters, fragments, and opaque non-hierarchical payloads (such as
+/// `data:` or `mailto:` URIs) from a URL string for safe `Debug` logging.
 pub(crate) fn redact_url_for_debug(raw_url: &str) -> String {
     let Ok(parsed) = Url::parse(raw_url) else {
         return "<INVALID_OR_REDACTED_URL>".to_owned();
     };
+    if parsed.cannot_be_a_base()
+        || parsed.scheme().eq_ignore_ascii_case("data")
+        || parsed.scheme().eq_ignore_ascii_case("blob")
+    {
+        return format!("{}:<REDACTED>", parsed.scheme());
+    }
     let mut out = String::new();
     out.push_str(parsed.scheme());
     out.push_str("://");
@@ -445,12 +465,35 @@ pub(crate) fn redact_url_for_debug(raw_url: &str) -> String {
 }
 
 /// Redact all occurrences of the provided [`SecretString`] values inside `text` using the
-/// Verus-backed [`StreamingLiteralRedactor`] from `oms-security-runtime`.
+/// Verus-backed [`StreamingLiteralRedactor`] from `oms-security-runtime` (failing closed on
+/// oversized secrets rather than skipping them).
 pub fn redact_secrets_in_text(text: &str, secrets: &[&SecretString]) -> String {
+    let mut working = text.to_owned();
     let mut rules = Vec::new();
+    let mut had_non_empty_secret = false;
+
     for (idx, secret) in secrets.iter().enumerate() {
-        let bytes = secret.expose_secret().as_bytes();
-        if bytes.is_empty() || bytes.len() > MAX_PROTECTED_SECRET_BYTES {
+        let raw = secret.expose_secret();
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        had_non_empty_secret = true;
+        if bytes.len() > MAX_PROTECTED_SECRET_BYTES {
+            // Never skip oversized secrets fail-open: scrub exact occurrences directly and also
+            // register bounded chunks with the streaming redactor to catch truncated fragments.
+            if working.contains(raw) {
+                working = working.replace(raw, "<REDACTED>");
+            }
+            for (chunk_idx, chunk) in bytes.chunks(MAX_PROTECTED_SECRET_BYTES).enumerate() {
+                if chunk.len() >= 16 {
+                    rules.push(ProtectedSecret::new(
+                        format!("a2a-secret-{idx}-chunk-{chunk_idx}"),
+                        chunk.to_vec(),
+                        b"<REDACTED>".to_vec(),
+                    ));
+                }
+            }
             continue;
         }
         rules.push(ProtectedSecret::new(
@@ -459,13 +502,18 @@ pub fn redact_secrets_in_text(text: &str, secrets: &[&SecretString]) -> String {
             b"<REDACTED>".to_vec(),
         ));
     }
+
+    if !had_non_empty_secret {
+        return working;
+    }
     if rules.is_empty() {
-        return text.to_owned();
+        // Fail closed if non-empty secrets were provided yet no streaming rules were built.
+        return "<REDACTED>".to_owned();
     }
     let Ok(redactor) = StreamingLiteralRedactor::new(rules, MAX_PROTECTED_SECRET_BYTES) else {
         return "<REDACTED>".to_owned();
     };
-    let redacted = redactor.redact_bytes(text.as_bytes());
+    let redacted = redactor.redact_bytes(working.as_bytes());
     String::from_utf8_lossy(&redacted).into_owned()
 }
 

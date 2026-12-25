@@ -25,11 +25,13 @@ impl ProtocolVersion {
     }
 
     /// Negotiate an incoming `A2A-Version` header/parameter value against supported versions
-    /// (Section 3.6.2).
+    /// (Section 3.6 & Section 3.6.2).
     ///
     /// - Absent or empty header/value defaults to [`ProtocolVersion::V0_3`].
-    /// - Only exact `Major.Minor` strings are matched (`"0.3"`, `"1.0"`).
-    /// - Unsupported versions return [`A2aError::VersionNotSupported`].
+    /// - Accepts `Major.Minor` or `Major.Minor.Patch` strings (`"0.3"`, `"0.3.0"`, `"1.0"`,
+    ///   `"1.0.1"`), matching strictly on `(Major, Minor)` and ignoring patch numbers per
+    ///   Section 3.6.
+    /// - Unsupported or malformed versions return [`A2aError::VersionNotSupported`].
     pub fn negotiate(raw_header: Option<&str>, supported: &[Self]) -> Result<Self, A2aError> {
         let supported_strs = || {
             supported
@@ -39,11 +41,14 @@ impl ProtocolVersion {
         };
 
         let candidate = match raw_header.map(str::trim) {
-            None | Some("" | "0.3") => Self::V0_3,
-            Some("1.0") => Self::V1_0,
-            Some(other) => {
-                return Err(A2aError::version_not_supported(other, supported_strs()));
-            }
+            None | Some("") => Self::V0_3,
+            Some(raw) => match parse_major_minor(raw) {
+                Some(("0", "3")) => Self::V0_3,
+                Some(("1", "0")) => Self::V1_0,
+                _ => {
+                    return Err(A2aError::version_not_supported(raw, supported_strs()));
+                }
+            },
         };
 
         if supported.contains(&candidate) {
@@ -55,6 +60,26 @@ impl ProtocolVersion {
             ))
         }
     }
+}
+
+fn parse_major_minor(raw: &str) -> Option<(&str, &str)> {
+    let mut parts = raw.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_num = |seg: &str| !seg.is_empty() && seg.bytes().all(|byte| byte.is_ascii_digit());
+    if !valid_num(major) || !valid_num(minor) {
+        return None;
+    }
+    if let Some(patch_seg) = patch {
+        if !valid_num(patch_seg) {
+            return None;
+        }
+    }
+    Some((major, minor))
 }
 
 impl fmt::Display for ProtocolVersion {

@@ -351,7 +351,9 @@ impl TryFrom<ProtoAgentCard> for AgentCard {
             url: prov.url,
             organization: prov.organization,
         });
-        let proto_caps = proto.capabilities.unwrap_or_default();
+        let proto_caps = proto
+            .capabilities
+            .ok_or_else(|| codec_err("ProtoAgentCard.capabilities is required"))?;
         let extensions = proto_caps
             .extensions
             .into_iter()

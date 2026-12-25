@@ -6,6 +6,7 @@ pub mod core;
 pub mod ids;
 pub mod requests;
 pub mod security;
+pub(crate) mod serde_helpers;
 
 pub use core::{
     Artifact, MAX_RAW_PART_BYTES, Message, Part, PartContent, Role, Task, TaskArtifactUpdateEvent,

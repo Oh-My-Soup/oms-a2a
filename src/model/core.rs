@@ -9,8 +9,12 @@ use base64::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::model::ids::{
-    ArtifactId, ContextId, ExtensionUri, MessageId, MetadataMap, TaskId, Timestamp,
+use crate::model::{
+    ids::{
+        ArtifactId, ContextId, ExtensionUri, MessageId, MetadataMap, TaskId, Timestamp,
+        redact_url_for_debug,
+    },
+    serde_helpers::{deserialize_null_default, deserialize_opt_id, deserialize_opt_timestamp},
 };
 
 /// Maximum permitted raw binary byte length for a single `Part::Raw` payload (16 MiB).
@@ -157,7 +161,10 @@ impl fmt::Display for Role {
 }
 
 /// Exclusive content payload inside an A2A [`Part`] (`oneof content`).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Implements a redacting `Debug` formatter that masks raw binary bytes and URL credentials/query
+/// parameters/opaque payloads.
+#[derive(Clone, PartialEq)]
 pub enum PartContent {
     /// UTF-8 textual content (`text`).
     Text(String),
@@ -167,6 +174,23 @@ pub enum PartContent {
     Url(String),
     /// Arbitrary structured JSON data (`data`, corresponding to `google.protobuf.Value`).
     Data(serde_json::Value),
+}
+
+impl fmt::Debug for PartContent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => formatter.debug_tuple("Text").field(text).finish(),
+            Self::Raw(bytes) => formatter
+                .debug_tuple("Raw")
+                .field(&format!("<REDACTED {} bytes>", bytes.len()))
+                .finish(),
+            Self::Url(uri) => formatter
+                .debug_tuple("Url")
+                .field(&redact_url_for_debug(uri))
+                .finish(),
+            Self::Data(value) => formatter.debug_tuple("Data").field(value).finish(),
+        }
+    }
 }
 
 /// Smallest unit of content within an A2A [`Message`] or [`Artifact`] (`lf.a2a.v1.Part`).
@@ -415,23 +439,41 @@ pub struct Message {
     /// Unique identifier for this message created by its sender.
     pub message_id: MessageId,
     /// Optional conversation/session context identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context_id: Option<ContextId>,
     /// Optional task identifier associating this message with an existing task.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub task_id: Option<TaskId>,
     /// Sender role (`ROLE_USER` or `ROLE_AGENT`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub role: Role,
     /// Ordered list of content parts making up this message.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub parts: Vec<Part>,
     /// Optional arbitrary metadata map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataMap>,
     /// URIs of extensions present or contributing to this message.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub extensions: Vec<ExtensionUri>,
     /// Task IDs referenced by this message for additional context.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub reference_task_ids: Vec<TaskId>,
 }
 
@@ -478,12 +520,17 @@ pub struct Artifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Content parts making up the artifact (at least one required).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub parts: Vec<Part>,
     /// Optional metadata map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataMap>,
     /// URIs of extensions relevant to this artifact.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub extensions: Vec<ExtensionUri>,
 }
 
@@ -492,12 +539,17 @@ pub struct Artifact {
 #[serde(rename_all = "camelCase")]
 pub struct TaskStatus {
     /// Current lifecycle state.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: TaskState,
     /// Optional status message from the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
     /// ISO 8601 UTC timestamp when this status was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub timestamp: Option<Timestamp>,
 }
 
@@ -519,7 +571,11 @@ pub struct Task {
     /// Server-generated unique identifier for the task.
     pub id: TaskId,
     /// Context identifier grouping related tasks and messages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context_id: Option<ContextId>,
     /// Current status of the task.
     pub status: TaskStatus,
@@ -567,10 +623,18 @@ pub struct TaskArtifactUpdateEvent {
     /// Artifact payload generated or appended.
     pub artifact: Artifact,
     /// If `true`, append parts to a previously transmitted artifact with the same `artifactId`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub append: bool,
     /// If `true`, marks the final chunk of this artifact.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub last_chunk: bool,
     /// Optional event metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,14 +5,18 @@ use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::model::ids::SecretString;
+use crate::model::{ids::SecretString, serde_helpers::deserialize_null_default};
 
 /// Wrapper for repeated string values in `SecurityRequirement.schemes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StringList {
     /// Individual string values (e.g. `OAuth2` scopes).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub list: Vec<String>,
 }
 
@@ -30,7 +34,11 @@ impl StringList {
 #[serde(rename_all = "camelCase")]
 pub struct SecurityRequirement {
     /// Map of security scheme names to required scopes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub schemes: BTreeMap<String, StringList>,
 }
 
@@ -125,8 +133,10 @@ pub struct ApiKeySecurityScheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Location of the API key: `"query"`, `"header"`, or `"cookie"`.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub location: String,
     /// Name of the header, query parameter, or cookie.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
 }
 
@@ -138,6 +148,7 @@ pub struct HttpAuthSecurityScheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// IANA HTTP authentication scheme name (e.g. `"Bearer"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub scheme: String,
     /// Optional bearer token format hint (e.g. `"JWT"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +177,7 @@ pub struct OpenIdConnectSecurityScheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// `OpenID` Connect Discovery URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub open_id_connect_url: String,
 }
 
@@ -258,17 +270,23 @@ impl<'de> Deserialize<'de> for OAuthFlows {
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizationCodeOAuthFlow {
     /// Authorization endpoint URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub authorization_url: String,
     /// Token endpoint URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub token_url: String,
     /// Optional refresh token endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    /// Map of available OAuth scopes to human-readable descriptions.
-    #[serde(default)]
+    /// Map of available OAuth scopes to human-readable descriptions (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scopes: BTreeMap<String, String>,
     /// Whether PKCE (RFC 7636) is required for this flow.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub pkce_required: bool,
 }
 
@@ -278,12 +296,13 @@ pub struct AuthorizationCodeOAuthFlow {
 #[serde(rename_all = "camelCase")]
 pub struct ClientCredentialsOAuthFlow {
     /// Token endpoint URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub token_url: String,
     /// Optional refresh token endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    /// Map of available OAuth scopes to human-readable descriptions.
-    #[serde(default)]
+    /// Map of available OAuth scopes to human-readable descriptions (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scopes: BTreeMap<String, String>,
 }
 
@@ -292,12 +311,21 @@ pub struct ClientCredentialsOAuthFlow {
 #[serde(rename_all = "camelCase")]
 pub struct ImplicitOAuthFlow {
     /// Authorization endpoint URL.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub authorization_url: String,
     /// Optional refresh token endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    /// Map of available OAuth scopes to human-readable descriptions.
-    #[serde(default)]
+    /// Map of available OAuth scopes to human-readable descriptions (optional; omitted when empty).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub scopes: BTreeMap<String, String>,
 }
 
@@ -306,12 +334,21 @@ pub struct ImplicitOAuthFlow {
 #[serde(rename_all = "camelCase")]
 pub struct PasswordOAuthFlow {
     /// Token endpoint URL.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub token_url: String,
     /// Optional refresh token endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    /// Map of available OAuth scopes to human-readable descriptions.
-    #[serde(default)]
+    /// Map of available OAuth scopes to human-readable descriptions (optional; omitted when empty).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub scopes: BTreeMap<String, String>,
 }
 
@@ -320,14 +357,16 @@ pub struct PasswordOAuthFlow {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCodeOAuthFlow {
     /// Device authorization endpoint URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub device_authorization_url: String,
     /// Token endpoint URL.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub token_url: String,
     /// Optional refresh token endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    /// Map of available OAuth scopes to human-readable descriptions.
-    #[serde(default)]
+    /// Map of available OAuth scopes to human-readable descriptions (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scopes: BTreeMap<String, String>,
 }
 
@@ -338,6 +377,7 @@ pub struct DeviceCodeOAuthFlow {
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticationInfo {
     /// HTTP authentication scheme from the IANA registry (e.g. `"Bearer"`, `"Basic"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub scheme: String,
     /// Optional credentials payload (e.g. bearer token).
     #[serde(default, skip_serializing_if = "Option::is_none")]

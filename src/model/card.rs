@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{
     ids::{ExtensionUri, MetadataMap, TenantId},
     security::{SecurityRequirement, SecurityScheme},
+    serde_helpers::{deserialize_null_default, deserialize_opt_id},
 };
 
 /// Well-known protocol binding identifier for JSON-RPC 2.0 over HTTP(S).
@@ -25,13 +26,20 @@ pub const PROTOCOL_BINDING_HTTP_JSON: &str = "HTTP+JSON";
 #[serde(rename_all = "camelCase")]
 pub struct AgentInterface {
     /// Absolute URL where this interface is exposed.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
     /// Protocol binding identifier (e.g. `"JSONRPC"`, `"GRPC"`, `"HTTP+JSON"`, or a custom URI).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub protocol_binding: String,
     /// Optional opaque tenant routing value that clients must echo on requests to this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// `Major.Minor` A2A protocol version exposed by this interface (e.g. `"1.0"`, `"0.3"`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub protocol_version: String,
 }
 
@@ -40,8 +48,10 @@ pub struct AgentInterface {
 #[serde(rename_all = "camelCase")]
 pub struct AgentProvider {
     /// URL of the provider's website or documentation.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
     /// Organization name of the provider.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub organization: String,
 }
 
@@ -55,7 +65,11 @@ pub struct AgentExtension {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// If `true`, clients must declare support for this extension to interact with the agent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub required: bool,
     /// Optional extension-specific configuration parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +90,11 @@ pub struct AgentCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_notifications: Option<bool>,
     /// Protocol extensions declared by the agent.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub extensions: Vec<AgentExtension>,
     /// Whether the agent supports authenticated extended Agent Card retrieval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,24 +106,44 @@ pub struct AgentCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSkill {
     /// Unique identifier for the skill.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: String,
     /// Human-readable skill name.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
     /// Detailed description of the skill.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub description: String,
     /// Keywords describing the skill.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
     /// Example prompts or usage scenarios.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub examples: Vec<String>,
     /// Input MIME types overriding agent defaults.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub input_modes: Vec<String>,
     /// Output MIME types overriding agent defaults.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub output_modes: Vec<String>,
     /// Skill-specific security requirements.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub security_requirements: Vec<SecurityRequirement>,
 }
 
@@ -114,8 +152,10 @@ pub struct AgentSkill {
 #[serde(rename_all = "camelCase")]
 pub struct AgentCardSignature {
     /// Base64url-encoded JWS Protected Header JSON object.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub protected: String,
     /// Base64url-encoded signature value.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub signature: String,
     /// Optional unprotected JWS header object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,35 +167,55 @@ pub struct AgentCardSignature {
 #[serde(rename_all = "camelCase")]
 pub struct AgentCard {
     /// Human-readable agent name (`REQUIRED`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
     /// Human-readable description of the agent (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
     /// Preference-ordered list of supported interfaces (`REQUIRED`; first entry is preferred).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub supported_interfaces: Vec<AgentInterface>,
     /// Optional service provider metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<AgentProvider>,
     /// Provider-defined version string of the agent (`REQUIRED`).
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub version: String,
     /// Optional URL providing additional documentation (`optional string`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation_url: Option<String>,
     /// Capability set declared by the agent (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub capabilities: AgentCapabilities,
     /// Named security schemes supported for authenticating with this agent.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub security_schemes: BTreeMap<String, SecurityScheme>,
     /// Security requirements applicable to all interactions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub security_requirements: Vec<SecurityRequirement>,
     /// Default supported input MIME types (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub default_input_modes: Vec<String>,
     /// Default supported output MIME types (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub default_output_modes: Vec<String>,
     /// Skills advertised by the agent (`REQUIRED`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub skills: Vec<AgentSkill>,
     /// Detached JWS signatures covering the canonicalized card without `signatures`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub signatures: Vec<AgentCardSignature>,
     /// Optional URL to an icon representing the agent (`optional string`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

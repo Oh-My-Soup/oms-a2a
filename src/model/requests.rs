@@ -12,6 +12,7 @@ use crate::model::{
         redact_url_for_debug,
     },
     security::AuthenticationInfo,
+    serde_helpers::{deserialize_null_default, deserialize_opt_id, deserialize_opt_timestamp},
 };
 
 /// Push notification webhook configuration associated with a task
@@ -23,15 +24,28 @@ use crate::model::{
 #[serde(rename_all = "camelCase")]
 pub struct TaskPushNotificationConfig {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Unique identifier for this push notification config (server-generated if omitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<PushConfigId>,
     /// Parent task ID (empty when supplied inline in `SendMessageConfiguration`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub task_id: Option<TaskId>,
     /// Webhook callback URL where `StreamResponse` notifications are delivered via HTTP POST.
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
     /// Optional secret verification token unique for this task/session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,7 +75,11 @@ impl fmt::Debug for TaskPushNotificationConfig {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageConfiguration {
     /// Media types the client accepts for response parts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub accepted_output_modes: Vec<String>,
     /// Optional push notification configuration to attach upon task creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +89,11 @@ pub struct SendMessageConfiguration {
     pub history_length: Option<i32>,
     /// If `true`, return immediately after creating the task instead of waiting for a terminal or
     /// interrupted state.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub return_immediately: bool,
 }
 
@@ -80,7 +102,11 @@ pub struct SendMessageConfiguration {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Message being sent to the agent.
     pub message: Message,
@@ -214,7 +240,11 @@ impl<'de> Deserialize<'de> for StreamResponse {
 #[serde(rename_all = "camelCase")]
 pub struct GetTaskRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Resource ID of the task to retrieve.
     pub id: TaskId,
@@ -228,10 +258,18 @@ pub struct GetTaskRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ListTasksRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Optional context ID filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context_id: Option<ContextId>,
     /// Optional current status state filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,7 +284,11 @@ pub struct ListTasksRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_length: Option<i32>,
     /// Return only tasks whose status timestamp is greater than or equal to this value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub status_timestamp_after: Option<Timestamp>,
     /// Whether to include task artifacts in the response (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,16 +296,20 @@ pub struct ListTasksRequest {
 }
 
 /// Response payload for `ListTasks` (`lf.a2a.v1.ListTasksResponse`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListTasksResponse {
     /// Matching tasks sorted by status timestamp descending.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tasks: Vec<Task>,
     /// Cursor token for the next page, or `""` on the final page (always present per Section 3.1.4).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub next_page_token: String,
     /// Effective page size used for this response.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub page_size: i32,
     /// Total matching tasks accessible to the caller prior to pagination.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub total_size: i32,
 }
 
@@ -272,7 +318,11 @@ pub struct ListTasksResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CancelTaskRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Resource ID of the task to cancel.
     pub id: TaskId,
@@ -286,7 +336,11 @@ pub struct CancelTaskRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeToTaskRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Resource ID of the task to subscribe to.
     pub id: TaskId,
@@ -298,7 +352,11 @@ pub struct SubscribeToTaskRequest {
 #[serde(rename_all = "camelCase")]
 pub struct GetTaskPushNotificationConfigRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Parent task resource ID.
     pub task_id: TaskId,
@@ -312,7 +370,11 @@ pub struct GetTaskPushNotificationConfigRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ListTaskPushNotificationConfigsRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Parent task resource ID.
     pub task_id: TaskId,
@@ -326,14 +388,14 @@ pub struct ListTaskPushNotificationConfigsRequest {
 
 /// Response payload for `ListTaskPushNotificationConfigs`
 /// (`lf.a2a.v1.ListTaskPushNotificationConfigsResponse`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListTaskPushNotificationConfigsResponse {
     /// Push notification configurations registered for the task.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub configs: Vec<TaskPushNotificationConfig>,
     /// Next page token, or empty string when exhausted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub next_page_token: String,
 }
 
@@ -343,7 +405,11 @@ pub struct ListTaskPushNotificationConfigsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DeleteTaskPushNotificationConfigRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
     /// Parent task resource ID.
     pub task_id: TaskId,
@@ -356,6 +422,10 @@ pub struct DeleteTaskPushNotificationConfigRequest {
 #[serde(rename_all = "camelCase")]
 pub struct GetExtendedAgentCardRequest {
     /// Optional opaque tenant routing identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant: Option<TenantId>,
 }

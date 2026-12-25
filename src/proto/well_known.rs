@@ -16,6 +16,10 @@ pub const TYPE_URL_BAD_REQUEST: &str = "type.googleapis.com/google.rpc.BadReques
 /// Maximum recursion depth when converting nested `google.protobuf.Value`/`Struct` graphs.
 pub const MAX_PROTO_STRUCT_DEPTH: usize = 128;
 
+/// Maximum total value/field nodes permitted when converting a `google.protobuf.Value`/`Struct`
+/// graph (prevents 2-byte/element protobuf memory amplification, `CS-37`).
+pub const MAX_PROTO_VALUE_NODES: usize = 16_384;
+
 /// Wire representation of `google.protobuf.Timestamp`.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct ProtoTimestamp {
@@ -178,41 +182,59 @@ impl ProtoAny {
     }
 }
 
-/// Convert a [`MetadataMap`] into a `google.protobuf.Struct` with bounded nesting depth.
+/// Convert a [`MetadataMap`] into a `google.protobuf.Struct` with bounded nesting depth and node
+/// count.
 pub fn metadata_to_proto_struct(map: &MetadataMap) -> Result<ProtoStruct, String> {
-    json_object_to_proto_struct(map, 0)
+    let mut budget = MAX_PROTO_VALUE_NODES;
+    json_object_to_proto_struct(map, 0, &mut budget)
 }
 
-/// Convert a `google.protobuf.Struct` into a [`MetadataMap`] with bounded nesting depth.
+/// Convert a `google.protobuf.Struct` into a [`MetadataMap`] with bounded nesting depth and node
+/// count.
 pub fn proto_struct_to_metadata(proto: &ProtoStruct) -> Result<MetadataMap, String> {
-    proto_struct_to_metadata_inner(proto, 0)
+    let mut budget = MAX_PROTO_VALUE_NODES;
+    proto_struct_to_metadata_inner(proto, 0, &mut budget)
 }
 
 /// Convert an arbitrary `serde_json::Value` into `google.protobuf.Value`.
 pub fn json_to_proto_value(value: &serde_json::Value) -> Result<ProtoValue, String> {
-    json_to_proto_value_inner(value, 0)
+    let mut budget = MAX_PROTO_VALUE_NODES;
+    json_to_proto_value_inner(value, 0, &mut budget)
 }
 
 /// Convert a `google.protobuf.Value` into `serde_json::Value`.
 pub fn proto_value_to_json(value: &ProtoValue) -> Result<serde_json::Value, String> {
-    proto_value_to_json_inner(value, 0)
+    let mut budget = MAX_PROTO_VALUE_NODES;
+    proto_value_to_json_inner(value, 0, &mut budget)
+}
+
+fn consume_node_budget(budget: &mut usize, count: usize) -> Result<(), String> {
+    *budget = budget.checked_sub(count).ok_or_else(|| {
+        format!("Protobuf Struct/Value node count exceeds maximum of {MAX_PROTO_VALUE_NODES}")
+    })?;
+    Ok(())
 }
 
 fn json_object_to_proto_struct(
     map: &BTreeMap<String, serde_json::Value>,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<ProtoStruct, String> {
     if depth >= MAX_PROTO_STRUCT_DEPTH {
         return Err(format!(
             "JSON struct nesting exceeds maximum depth of {MAX_PROTO_STRUCT_DEPTH}"
         ));
     }
+    consume_node_budget(budget, 1)?;
     let next_depth = depth
         .checked_add(1)
         .ok_or_else(|| "depth counter overflow".to_owned())?;
     let mut fields = BTreeMap::new();
     for (key, val) in map {
-        fields.insert(key.clone(), json_to_proto_value_inner(val, next_depth)?);
+        fields.insert(
+            key.clone(),
+            json_to_proto_value_inner(val, next_depth, budget)?,
+        );
     }
     Ok(ProtoStruct { fields })
 }
@@ -220,12 +242,14 @@ fn json_object_to_proto_struct(
 fn json_to_proto_value_inner(
     value: &serde_json::Value,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<ProtoValue, String> {
     if depth >= MAX_PROTO_STRUCT_DEPTH {
         return Err(format!(
             "JSON value nesting exceeds maximum depth of {MAX_PROTO_STRUCT_DEPTH}"
         ));
     }
+    consume_node_budget(budget, 1)?;
     let next_depth = depth
         .checked_add(1)
         .ok_or_else(|| "depth counter overflow".to_owned())?;
@@ -246,16 +270,29 @@ fn json_to_proto_value_inner(
         }
         serde_json::Value::String(text) => ProtoValueKind::StringValue(text.clone()),
         serde_json::Value::Array(items) => {
+            if items.len() > *budget {
+                return Err(format!(
+                    "Protobuf ListValue exceeds maximum node budget of {MAX_PROTO_VALUE_NODES}"
+                ));
+            }
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(json_to_proto_value_inner(item, next_depth)?);
+                values.push(json_to_proto_value_inner(item, next_depth, budget)?);
             }
             ProtoValueKind::ListValue(ProtoListValue { values })
         }
         serde_json::Value::Object(obj) => {
+            if obj.len() > *budget {
+                return Err(format!(
+                    "Protobuf Struct exceeds maximum node budget of {MAX_PROTO_VALUE_NODES}"
+                ));
+            }
             let mut fields = BTreeMap::new();
             for (key, item) in obj {
-                fields.insert(key.clone(), json_to_proto_value_inner(item, next_depth)?);
+                fields.insert(
+                    key.clone(),
+                    json_to_proto_value_inner(item, next_depth, budget)?,
+                );
             }
             ProtoValueKind::StructValue(ProtoStruct { fields })
         }
@@ -266,10 +303,17 @@ fn json_to_proto_value_inner(
 fn proto_struct_to_metadata_inner(
     proto: &ProtoStruct,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<MetadataMap, String> {
     if depth >= MAX_PROTO_STRUCT_DEPTH {
         return Err(format!(
             "Protobuf Struct nesting exceeds maximum depth of {MAX_PROTO_STRUCT_DEPTH}"
+        ));
+    }
+    consume_node_budget(budget, 1)?;
+    if proto.fields.len() > *budget {
+        return Err(format!(
+            "Protobuf Struct exceeds maximum node budget of {MAX_PROTO_VALUE_NODES}"
         ));
     }
     let next_depth = depth
@@ -277,7 +321,10 @@ fn proto_struct_to_metadata_inner(
         .ok_or_else(|| "depth counter overflow".to_owned())?;
     let mut out = BTreeMap::new();
     for (key, val) in &proto.fields {
-        out.insert(key.clone(), proto_value_to_json_inner(val, next_depth)?);
+        out.insert(
+            key.clone(),
+            proto_value_to_json_inner(val, next_depth, budget)?,
+        );
     }
     Ok(out)
 }
@@ -285,12 +332,14 @@ fn proto_struct_to_metadata_inner(
 fn proto_value_to_json_inner(
     value: &ProtoValue,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<serde_json::Value, String> {
     if depth >= MAX_PROTO_STRUCT_DEPTH {
         return Err(format!(
             "Protobuf Value nesting exceeds maximum depth of {MAX_PROTO_STRUCT_DEPTH}"
         ));
     }
+    consume_node_budget(budget, 1)?;
     let next_depth = depth
         .checked_add(1)
         .ok_or_else(|| "depth counter overflow".to_owned())?;
@@ -315,16 +364,29 @@ fn proto_value_to_json_inner(
             Ok(serde_json::Value::Number(number))
         }
         ProtoValueKind::ListValue(list) => {
+            if list.values.len() > *budget {
+                return Err(format!(
+                    "Protobuf ListValue exceeds maximum node budget of {MAX_PROTO_VALUE_NODES}"
+                ));
+            }
             let mut items = Vec::with_capacity(list.values.len());
             for item in &list.values {
-                items.push(proto_value_to_json_inner(item, next_depth)?);
+                items.push(proto_value_to_json_inner(item, next_depth, budget)?);
             }
             Ok(serde_json::Value::Array(items))
         }
         ProtoValueKind::StructValue(struct_val) => {
+            if struct_val.fields.len() > *budget {
+                return Err(format!(
+                    "Protobuf Struct exceeds maximum node budget of {MAX_PROTO_VALUE_NODES}"
+                ));
+            }
             let mut obj = serde_json::Map::with_capacity(struct_val.fields.len());
             for (key, item) in &struct_val.fields {
-                obj.insert(key.clone(), proto_value_to_json_inner(item, next_depth)?);
+                obj.insert(
+                    key.clone(),
+                    proto_value_to_json_inner(item, next_depth, budget)?,
+                );
             }
             Ok(serde_json::Value::Object(obj))
         }

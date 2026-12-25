@@ -29,6 +29,12 @@ use crate::{
     },
 };
 
+/// Maximum decoded byte size accepted for `grpc-status-details-bin` (`CS-37`).
+pub const MAX_GRPC_STATUS_DETAILS_BIN_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `google.protobuf.Any` detail entries accepted inside `google.rpc.Status`.
+pub const MAX_GRPC_STATUS_DETAIL_ITEMS: usize = 64;
+
 impl A2aError {
     /// Canonical JSON-RPC 2.0 numeric error code (Section 5.4 & Section 9.5).
     pub const fn jsonrpc_code(&self) -> i32 {
@@ -278,6 +284,7 @@ impl A2aError {
                     };
                     proto_details.push(ProtoAny::pack(TYPE_URL_BAD_REQUEST, &bad_req));
                 }
+                ErrorDetail::Unknown { .. } => {}
             }
         }
         let status = RpcStatus {
@@ -406,6 +413,17 @@ impl A2aError {
 
     /// Reconstruct a typed [`A2aError`] from a gRPC `grpc-status-details-bin` base64 header value.
     pub fn from_grpc_status_details_base64(encoded: &str) -> Result<Self, Self> {
+        let max_encoded_len = MAX_GRPC_STATUS_DETAILS_BIN_BYTES
+            .checked_div(3)
+            .and_then(|blocks| blocks.checked_add(2))
+            .and_then(|blocks| blocks.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        if encoded.len() > max_encoded_len {
+            return Err(Self::payload_too_large(
+                "grpc-status-details-bin header exceeds maximum permitted size",
+                MAX_GRPC_STATUS_DETAILS_BIN_BYTES,
+            ));
+        }
         let bytes = STANDARD_NO_PAD
             .decode(encoded)
             .or_else(|_| STANDARD.decode(encoded))
@@ -419,8 +437,20 @@ impl A2aError {
 
     /// Reconstruct a typed [`A2aError`] from raw `google.rpc.Status` protobuf wire bytes.
     pub fn from_grpc_status_details_bin(bytes: &[u8]) -> Result<Self, Self> {
+        if bytes.len() > MAX_GRPC_STATUS_DETAILS_BIN_BYTES {
+            return Err(Self::payload_too_large(
+                "grpc-status-details-bin payload exceeds maximum permitted size",
+                MAX_GRPC_STATUS_DETAILS_BIN_BYTES,
+            ));
+        }
         let status = RpcStatus::decode(bytes)
             .map_err(|err| Self::codec(format!("failed decoding google.rpc.Status: {err}")))?;
+        if status.details.len() > MAX_GRPC_STATUS_DETAIL_ITEMS {
+            return Err(Self::payload_too_large(
+                "google.rpc.Status contains too many detail entries",
+                MAX_GRPC_STATUS_DETAIL_ITEMS,
+            ));
+        }
         let mut details = Vec::new();
         for any in &status.details {
             if any.type_url == TYPE_URL_ERROR_INFO {

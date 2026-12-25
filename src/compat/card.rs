@@ -9,7 +9,7 @@ use crate::{
     model::{
         AgentCapabilities, AgentCard, AgentCardSignature, AgentExtension, AgentInterface,
         AgentProvider, AgentSkill, ApiKeySecurityScheme, AuthorizationCodeOAuthFlow,
-        ClientCredentialsOAuthFlow, DeviceCodeOAuthFlow, HttpAuthSecurityScheme, ImplicitOAuthFlow,
+        ClientCredentialsOAuthFlow, HttpAuthSecurityScheme, ImplicitOAuthFlow,
         MutualTlsSecurityScheme, OAuth2SecurityScheme, OAuthFlows, OpenIdConnectSecurityScheme,
         PROTOCOL_BINDING_JSONRPC, PasswordOAuthFlow, SecurityRequirement, SecurityScheme,
         StringList,
@@ -70,13 +70,53 @@ pub struct V03AgentSkill {
     pub security: Vec<BTreeMap<String, Vec<String>>>,
 }
 
-/// A2A v0.3.0 `OAuthFlows` object (`OpenAPI` 3.0 shape with optional named flow properties).
+/// A2A v0.3.0 `AuthorizationCodeOAuthFlow` (strictly omits v1.0-only `pkceRequired`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V03AuthorizationCodeOAuthFlow {
+    /// Authorization endpoint URL.
+    pub authorization_url: String,
+    /// Token endpoint URL.
+    pub token_url: String,
+    /// Optional refresh token endpoint URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_url: Option<String>,
+    /// Map of available OAuth scopes to human-readable descriptions.
+    #[serde(default)]
+    pub scopes: BTreeMap<String, String>,
+}
+
+impl From<V03AuthorizationCodeOAuthFlow> for AuthorizationCodeOAuthFlow {
+    fn from(flow: V03AuthorizationCodeOAuthFlow) -> Self {
+        Self {
+            authorization_url: flow.authorization_url,
+            token_url: flow.token_url,
+            refresh_url: flow.refresh_url,
+            scopes: flow.scopes,
+            pkce_required: false,
+        }
+    }
+}
+
+impl From<&AuthorizationCodeOAuthFlow> for V03AuthorizationCodeOAuthFlow {
+    fn from(flow: &AuthorizationCodeOAuthFlow) -> Self {
+        Self {
+            authorization_url: flow.authorization_url.clone(),
+            token_url: flow.token_url.clone(),
+            refresh_url: flow.refresh_url.clone(),
+            scopes: flow.scopes.clone(),
+        }
+    }
+}
+
+/// A2A v0.3.0 `OAuthFlows` object (`OpenAPI` 3.0 shape with optional named flow properties;
+/// strictly excludes v1.0-only `deviceCode` and `pkceRequired`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct V03OAuthFlows {
     /// Authorization Code flow configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorization_code: Option<AuthorizationCodeOAuthFlow>,
+    pub authorization_code: Option<V03AuthorizationCodeOAuthFlow>,
     /// Client Credentials flow configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_credentials: Option<ClientCredentialsOAuthFlow>,
@@ -86,9 +126,30 @@ pub struct V03OAuthFlows {
     /// Resource Owner Password flow configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<PasswordOAuthFlow>,
-    /// Device Code flow configuration (accepted for forward interop).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_code: Option<DeviceCodeOAuthFlow>,
+}
+
+impl V03OAuthFlows {
+    /// Expand every populated v0.3.0 flow into `(flow_suffix, OAuthFlows)` pairs so multi-flow
+    /// v0.3.0 OAuth objects are preserved without silent loss.
+    fn into_v1_flows(self) -> Vec<(&'static str, OAuthFlows)> {
+        let mut out = Vec::new();
+        if let Some(cfg) = self.authorization_code {
+            out.push((
+                "authorizationCode",
+                OAuthFlows::AuthorizationCode(cfg.into()),
+            ));
+        }
+        if let Some(cfg) = self.client_credentials {
+            out.push(("clientCredentials", OAuthFlows::ClientCredentials(cfg)));
+        }
+        if let Some(cfg) = self.implicit {
+            out.push(("implicit", OAuthFlows::Implicit(cfg)));
+        }
+        if let Some(cfg) = self.password {
+            out.push(("password", OAuthFlows::Password(cfg)));
+        }
+        out
+    }
 }
 
 /// A2A v0.3.0 `OpenAPI` 3.0 tagged `SecurityScheme`.
@@ -162,7 +223,7 @@ pub enum V03SecurityScheme {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct V03AgentCard {
-    /// Protocol version string (e.g. `"0.3.0"`).
+    /// Protocol version string (always `"0.3.0"` when exported).
     #[serde(default = "default_v03_protocol_version")]
     pub protocol_version: String,
     /// Human-readable agent name.
@@ -209,7 +270,7 @@ pub struct V03AgentCard {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_authenticated_extended_card: Option<bool>,
-    /// JWS signatures computed over the card.
+    /// JWS signatures computed specifically over this v0.3.0 card schema.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<AgentCardSignature>,
 }
@@ -235,21 +296,51 @@ pub fn normalize_protocol_version(raw: &str) -> String {
     }
 }
 
-fn v03_security_list_to_v1(items: Vec<BTreeMap<String, Vec<String>>>) -> Vec<SecurityRequirement> {
-    items
-        .into_iter()
-        .map(|entry| SecurityRequirement {
-            schemes: entry
-                .into_iter()
-                .map(|(name, scopes)| (name, StringList { list: scopes }))
-                .collect(),
-        })
-        .collect()
+fn v03_security_list_to_v1(
+    items: Vec<BTreeMap<String, Vec<String>>>,
+    expanded_schemes: &BTreeMap<String, Vec<String>>,
+) -> Vec<SecurityRequirement> {
+    let mut out = Vec::new();
+    for entry in items {
+        let mut combinations: Vec<BTreeMap<String, StringList>> = vec![BTreeMap::new()];
+        for (name, scopes) in entry {
+            let candidates = expanded_schemes
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| vec![name]);
+            let mut next_combinations = Vec::new();
+            for base in &combinations {
+                for candidate in &candidates {
+                    let mut extended = base.clone();
+                    extended.insert(
+                        candidate.clone(),
+                        StringList {
+                            list: scopes.clone(),
+                        },
+                    );
+                    next_combinations.push(extended);
+                }
+            }
+            combinations = next_combinations;
+        }
+        for schemes in combinations {
+            out.push(SecurityRequirement { schemes });
+        }
+    }
+    out
 }
 
-fn v1_security_list_to_v03(items: &[SecurityRequirement]) -> Vec<BTreeMap<String, Vec<String>>> {
+fn v1_security_list_to_v03(
+    items: &[SecurityRequirement],
+    omitted_schemes: &BTreeSet<String>,
+) -> Vec<BTreeMap<String, Vec<String>>> {
     items
         .iter()
+        .filter(|req| {
+            !req.schemes
+                .keys()
+                .any(|name| omitted_schemes.contains(name))
+        })
         .map(|req| {
             req.schemes
                 .iter()
@@ -263,38 +354,41 @@ impl TryFrom<V03OAuthFlows> for OAuthFlows {
     type Error = A2aError;
 
     fn try_from(flows: V03OAuthFlows) -> Result<Self, Self::Error> {
-        if let Some(cfg) = flows.authorization_code {
-            return Ok(Self::AuthorizationCode(cfg));
+        let mut expanded = flows.into_v1_flows();
+        match expanded.len() {
+            0 => Err(A2aError::codec(
+                "v0.3.0 OAuthFlows must declare at least one supported OAuth 2.0 flow",
+            )),
+            1 => expanded
+                .pop()
+                .map(|(_, flow)| flow)
+                .ok_or_else(|| A2aError::codec("empty expanded OAuthFlows")),
+            count => Err(A2aError::codec(format!(
+                "v0.3.0 OAuthFlows declares {count} flows; cannot collapse to a single v1.0.1 OAuthFlows oneof without loss (use v03_card_to_v1)"
+            ))),
         }
-        if let Some(cfg) = flows.client_credentials {
-            return Ok(Self::ClientCredentials(cfg));
-        }
-        if let Some(cfg) = flows.device_code {
-            return Ok(Self::DeviceCode(cfg));
-        }
-        if let Some(cfg) = flows.implicit {
-            return Ok(Self::Implicit(cfg));
-        }
-        if let Some(cfg) = flows.password {
-            return Ok(Self::Password(cfg));
-        }
-        Err(A2aError::codec(
-            "v0.3.0 OAuthFlows must declare at least one supported OAuth 2.0 flow",
-        ))
     }
 }
 
-impl From<&OAuthFlows> for V03OAuthFlows {
-    fn from(flows: &OAuthFlows) -> Self {
+impl TryFrom<&OAuthFlows> for V03OAuthFlows {
+    type Error = A2aError;
+
+    fn try_from(flows: &OAuthFlows) -> Result<Self, Self::Error> {
         let mut out = Self::default();
         match flows {
-            OAuthFlows::AuthorizationCode(cfg) => out.authorization_code = Some(cfg.clone()),
+            OAuthFlows::AuthorizationCode(cfg) => {
+                out.authorization_code = Some(V03AuthorizationCodeOAuthFlow::from(cfg));
+            }
             OAuthFlows::ClientCredentials(cfg) => out.client_credentials = Some(cfg.clone()),
             OAuthFlows::Implicit(cfg) => out.implicit = Some(cfg.clone()),
             OAuthFlows::Password(cfg) => out.password = Some(cfg.clone()),
-            OAuthFlows::DeviceCode(cfg) => out.device_code = Some(cfg.clone()),
+            OAuthFlows::DeviceCode(_) => {
+                return Err(A2aError::codec(
+                    "OAuthFlows::DeviceCode is a v1.0.1-only flow and cannot be represented in v0.3.0",
+                ));
+            }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -344,9 +438,11 @@ impl TryFrom<V03SecurityScheme> for SecurityScheme {
     }
 }
 
-impl From<&SecurityScheme> for V03SecurityScheme {
-    fn from(scheme: &SecurityScheme) -> Self {
-        match scheme {
+impl TryFrom<&SecurityScheme> for V03SecurityScheme {
+    type Error = A2aError;
+
+    fn try_from(scheme: &SecurityScheme) -> Result<Self, Self::Error> {
+        Ok(match scheme {
             SecurityScheme::ApiKey(cfg) => Self::ApiKey {
                 description: cfg.description.clone(),
                 location: cfg.location.clone(),
@@ -359,7 +455,7 @@ impl From<&SecurityScheme> for V03SecurityScheme {
             },
             SecurityScheme::OAuth2(cfg) => Self::OAuth2 {
                 description: cfg.description.clone(),
-                flows: Box::new(V03OAuthFlows::from(&cfg.flows)),
+                flows: Box::new(V03OAuthFlows::try_from(&cfg.flows)?),
                 oauth2_metadata_url: cfg.oauth2_metadata_url.clone(),
             },
             SecurityScheme::OpenIdConnect(cfg) => Self::OpenIdConnect {
@@ -369,11 +465,16 @@ impl From<&SecurityScheme> for V03SecurityScheme {
             SecurityScheme::MutualTls(cfg) => Self::MutualTls {
                 description: cfg.description.clone(),
             },
-        }
+        })
     }
 }
 
 /// Convert a v0.3.0 [`V03AgentCard`] into the canonical v1.0.1 [`AgentCard`].
+///
+/// - Multi-flow v0.3.0 `OAuthFlows` are expanded into distinct v1.0.1 `securitySchemes` entries
+///   and corresponding OR-alternatives in `securityRequirements` without silent flow loss.
+/// - Detached v0.3.0 `signatures` are cleared because JWS signatures computed over the v0.3.0
+///   wire schema cannot verify against the incompatible v1.0.1 schema.
 pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
     if card.url.trim().is_empty() {
         return Err(A2aError::invalid_field(
@@ -409,9 +510,54 @@ pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
         }
     }
 
+    let existing_keys: BTreeSet<String> = card.security_schemes.keys().cloned().collect();
     let mut security_schemes = BTreeMap::new();
+    let mut expanded_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
     for (name, scheme) in card.security_schemes {
-        security_schemes.insert(name, SecurityScheme::try_from(scheme)?);
+        if let V03SecurityScheme::OAuth2 {
+            description,
+            flows,
+            oauth2_metadata_url,
+        } = scheme
+        {
+            let flow_list = flows.into_v1_flows();
+            if flow_list.is_empty() {
+                return Err(A2aError::codec(
+                    "v0.3.0 OAuthFlows must declare at least one supported OAuth 2.0 flow",
+                ));
+            }
+            let mut mapped_names = Vec::with_capacity(flow_list.len());
+            for (idx, (suffix, flow)) in flow_list.into_iter().enumerate() {
+                let target_key = if idx == 0 {
+                    name.clone()
+                } else {
+                    let mut candidate = format!("{name}_{suffix}");
+                    let mut counter = 2_u32;
+                    while existing_keys.contains(&candidate)
+                        || security_schemes.contains_key(&candidate)
+                    {
+                        candidate = format!("{name}_{suffix}_{counter}");
+                        counter = counter.saturating_add(1);
+                    }
+                    candidate
+                };
+                security_schemes.insert(
+                    target_key.clone(),
+                    SecurityScheme::OAuth2(OAuth2SecurityScheme {
+                        description: description.clone(),
+                        flows: flow,
+                        oauth2_metadata_url: oauth2_metadata_url.clone(),
+                    }),
+                );
+                mapped_names.push(target_key);
+            }
+            if mapped_names.len() > 1 {
+                expanded_map.insert(name, mapped_names);
+            }
+        } else {
+            security_schemes.insert(name, SecurityScheme::try_from(scheme)?);
+        }
     }
 
     let skills = card
@@ -425,7 +571,7 @@ pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
             examples: skill.examples,
             input_modes: skill.input_modes,
             output_modes: skill.output_modes,
-            security_requirements: v03_security_list_to_v1(skill.security),
+            security_requirements: v03_security_list_to_v1(skill.security, &expanded_map),
         })
         .collect();
 
@@ -443,44 +589,63 @@ pub fn v03_card_to_v1(card: V03AgentCard) -> Result<AgentCard, A2aError> {
             extended_agent_card: card.supports_authenticated_extended_card,
         },
         security_schemes,
-        security_requirements: v03_security_list_to_v1(card.security),
+        security_requirements: v03_security_list_to_v1(card.security, &expanded_map),
         default_input_modes: card.default_input_modes,
         default_output_modes: card.default_output_modes,
         skills,
-        signatures: card.signatures,
+        // Never copy incompatible v0.3.0 JWS signatures onto the canonical v1.0.1 schema.
+        signatures: Vec::new(),
         icon_url: card.icon_url,
     })
 }
 
 /// Emit a v0.3.0 [`V03AgentCard`] from a canonical v1.0.1 [`AgentCard`].
+///
+/// - Selects the primary interface preferring v0.3 JSON-RPC, then any v0.3 interface, then
+///   JSON-RPC, before falling back to `supportedInterfaces[0]`.
+/// - Always emits `protocolVersion: "0.3.0"`.
+/// - Deduplicates `additionalInterfaces` by `(url, transport)`.
+/// - Strips v1.0.1-only OAuth fields (`deviceCode` schemes and `pkceRequired`).
+/// - Clears detached v1.0.1 `signatures` because they cannot verify against the v0.3.0 schema.
 pub fn v1_card_to_v03(card: &AgentCard) -> Result<V03AgentCard, A2aError> {
-    let primary = card.supported_interfaces.first().ok_or_else(|| {
+    let primary = select_v03_primary_interface(&card.supported_interfaces).ok_or_else(|| {
         A2aError::invalid_field(
             "supportedInterfaces",
             "AgentCard must declare at least one supported interface for v0.3.0 export",
         )
     })?;
 
-    let protocol_version = if primary.protocol_version == "0.3" {
-        "0.3.0".to_owned()
-    } else {
-        primary.protocol_version.clone()
-    };
+    let mut additional_interfaces = Vec::new();
+    let mut seen = BTreeSet::new();
+    if seen.insert((primary.url.clone(), primary.protocol_binding.clone())) {
+        additional_interfaces.push(V03AgentInterface {
+            url: primary.url.clone(),
+            transport: primary.protocol_binding.clone(),
+        });
+    }
+    for iface in &card.supported_interfaces {
+        if seen.insert((iface.url.clone(), iface.protocol_binding.clone())) {
+            additional_interfaces.push(V03AgentInterface {
+                url: iface.url.clone(),
+                transport: iface.protocol_binding.clone(),
+            });
+        }
+    }
 
-    let additional_interfaces = card
-        .supported_interfaces
-        .iter()
-        .map(|iface| V03AgentInterface {
-            url: iface.url.clone(),
-            transport: iface.protocol_binding.clone(),
-        })
-        .collect();
-
-    let security_schemes = card
-        .security_schemes
-        .iter()
-        .map(|(name, scheme)| (name.clone(), V03SecurityScheme::from(scheme)))
-        .collect();
+    let mut security_schemes = BTreeMap::new();
+    let mut omitted_schemes = BTreeSet::new();
+    for (name, scheme) in &card.security_schemes {
+        match V03SecurityScheme::try_from(scheme) {
+            Ok(v03_scheme) => {
+                security_schemes.insert(name.clone(), v03_scheme);
+            }
+            Err(_) => {
+                // Omit v1.0-only schemes (e.g. DeviceCode-only OAuth2) rather than leaking
+                // schema-invalid fields onto the v0.3.0 Agent Card.
+                omitted_schemes.insert(name.clone());
+            }
+        }
+    }
 
     let skills = card
         .skills
@@ -493,12 +658,12 @@ pub fn v1_card_to_v03(card: &AgentCard) -> Result<V03AgentCard, A2aError> {
             examples: skill.examples.clone(),
             input_modes: skill.input_modes.clone(),
             output_modes: skill.output_modes.clone(),
-            security: v1_security_list_to_v03(&skill.security_requirements),
+            security: v1_security_list_to_v03(&skill.security_requirements, &omitted_schemes),
         })
         .collect();
 
     Ok(V03AgentCard {
-        protocol_version,
+        protocol_version: default_v03_protocol_version(),
         name: card.name.clone(),
         description: card.description.clone(),
         url: primary.url.clone(),
@@ -515,13 +680,34 @@ pub fn v1_card_to_v03(card: &AgentCard) -> Result<V03AgentCard, A2aError> {
             extensions: card.capabilities.extensions.clone(),
         },
         security_schemes,
-        security: v1_security_list_to_v03(&card.security_requirements),
+        security: v1_security_list_to_v03(&card.security_requirements, &omitted_schemes),
         default_input_modes: card.default_input_modes.clone(),
         default_output_modes: card.default_output_modes.clone(),
         skills,
         supports_authenticated_extended_card: card.capabilities.extended_agent_card,
-        signatures: card.signatures.clone(),
+        // Never copy incompatible v1.0.1 JWS signatures onto the v0.3.0 wire schema.
+        signatures: Vec::new(),
     })
+}
+
+fn select_v03_primary_interface(interfaces: &[AgentInterface]) -> Option<&AgentInterface> {
+    interfaces
+        .iter()
+        .find(|iface| {
+            normalize_protocol_version(&iface.protocol_version) == "0.3"
+                && iface.protocol_binding == PROTOCOL_BINDING_JSONRPC
+        })
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|iface| normalize_protocol_version(&iface.protocol_version) == "0.3")
+        })
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|iface| iface.protocol_binding == PROTOCOL_BINDING_JSONRPC)
+        })
+        .or_else(|| interfaces.first())
 }
 
 /// Detected Agent Card wire schema version.
@@ -566,7 +752,7 @@ pub fn parse_agent_card_any_version(
                 if let Ok(parsed) =
                     serde_json::from_value::<Vec<BTreeMap<String, Vec<String>>>>(legacy_sec.clone())
                 {
-                    card.security_requirements = v03_security_list_to_v1(parsed);
+                    card.security_requirements = v03_security_list_to_v1(parsed, &BTreeMap::new());
                 }
             }
         }

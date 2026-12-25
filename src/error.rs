@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use http::StatusCode;
 use prost::Message as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{model::ValidationError, proto::well_known::RpcStatus};
 
@@ -132,44 +132,172 @@ impl FieldViolation {
 }
 
 /// `ProtoJSON` `Any` detail object embedded inside JSON-RPC `error.data` and HTTP `error.details`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "@type")]
+///
+/// Open-world by design: unknown `@type` payloads (such as `google.rpc.RetryInfo`,
+/// `google.rpc.DebugInfo`, or non-standard JSON-RPC `error.data` values) deserialize cleanly into
+/// [`ErrorDetail::Unknown`] rather than failing the error decoder.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ErrorDetail {
     /// `type.googleapis.com/google.rpc.ErrorInfo`
-    #[serde(rename = "type.googleapis.com/google.rpc.ErrorInfo")]
     ErrorInfo {
         /// Reason constant in `UPPER_SNAKE_CASE` (e.g. `"TASK_NOT_FOUND"`).
         reason: String,
         /// Domain string (`"a2a-protocol.org"`).
         domain: String,
         /// Optional context metadata map.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         metadata: BTreeMap<String, String>,
     },
     /// `type.googleapis.com/google.rpc.BadRequest`
-    #[serde(rename = "type.googleapis.com/google.rpc.BadRequest")]
     BadRequest {
         /// Structured list of invalid fields.
-        #[serde(rename = "fieldViolations")]
         field_violations: Vec<FieldViolation>,
+    },
+    /// Unknown `ProtoJSON` `Any` detail (`@type`) or arbitrary JSON-RPC `error.data` payload.
+    Unknown {
+        /// `@type` URL if present on the object, or empty string for untyped JSON-RPC `data`.
+        type_url: String,
+        /// Original JSON value preserved losslessly.
+        value: serde_json::Value,
     },
 }
 
+impl Serialize for ErrorDetail {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        match self {
+            Self::ErrorInfo {
+                reason,
+                domain,
+                metadata,
+            } => {
+                let len = if metadata.is_empty() { 3 } else { 4 };
+                let mut map = serializer.serialize_map(Some(len))?;
+                map.serialize_entry("@type", "type.googleapis.com/google.rpc.ErrorInfo")?;
+                map.serialize_entry("reason", reason)?;
+                map.serialize_entry("domain", domain)?;
+                if !metadata.is_empty() {
+                    map.serialize_entry("metadata", metadata)?;
+                }
+                map.end()
+            }
+            Self::BadRequest { field_violations } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("@type", "type.googleapis.com/google.rpc.BadRequest")?;
+                map.serialize_entry("fieldViolations", field_violations)?;
+                map.end()
+            }
+            Self::Unknown { value, .. } => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorDetail {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(parse_error_detail_value(value))
+    }
+}
+
+fn parse_error_detail_value(value: serde_json::Value) -> ErrorDetail {
+    let type_url = value
+        .as_object()
+        .and_then(|obj| obj.get("@type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if type_url == "type.googleapis.com/google.rpc.ErrorInfo" {
+        if let Some(obj) = value.as_object() {
+            let reason = obj
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let domain = obj
+                .get("domain")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let metadata = obj
+                .get("metadata")
+                .and_then(serde_json::Value::as_object)
+                .map_or_default(|meta_obj| {
+                    meta_obj
+                        .iter()
+                        .filter_map(|(key, val)| {
+                            val.as_str().map(|text| (key.clone(), text.to_owned()))
+                        })
+                        .collect()
+                });
+            return ErrorDetail::ErrorInfo {
+                reason,
+                domain,
+                metadata,
+            };
+        }
+    } else if type_url == "type.googleapis.com/google.rpc.BadRequest" {
+        if let Some(obj) = value.as_object() {
+            let field_violations = obj
+                .get("fieldViolations")
+                .and_then(|raw| serde_json::from_value::<Vec<FieldViolation>>(raw.clone()).ok())
+                .unwrap_or_default();
+            return ErrorDetail::BadRequest { field_violations };
+        }
+    }
+
+    ErrorDetail::Unknown { type_url, value }
+}
+
+fn deserialize_jsonrpc_error_data<'de, D>(deserializer: D) -> Result<Vec<ErrorDetail>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match raw {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            items.into_iter().map(parse_error_detail_value).collect()
+        }
+        Some(other) => vec![parse_error_detail_value(other)],
+    })
+}
+
+fn deserialize_http_error_details<'de, D>(deserializer: D) -> Result<Vec<ErrorDetail>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            Ok(items.into_iter().map(parse_error_detail_value).collect())
+        }
+        Some(_) => Err(de::Error::custom(
+            "HTTP error `details` must be a JSON array or null",
+        )),
+    }
+}
+
 /// JSON-RPC 2.0 `error` object per A2A Section 9.5.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcErrorObject {
     /// Numeric JSON-RPC 2.0 or A2A error code.
     pub code: i32,
     /// Human-readable error message.
     pub message: String,
-    /// Array of `ProtoJSON` `Any` error detail objects (`@type`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Array of `ProtoJSON` `Any` error detail objects (`@type`), also tolerating `null`, a
+    /// single JSON object, or scalar JSON-RPC 2.0 `error.data` values during deserialization.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_jsonrpc_error_data",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub data: Vec<ErrorDetail>,
 }
 
 /// Inner `google.rpc.Status`-compatible JSON error object for HTTP+JSON/REST responses
 /// (Section 11.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpErrorBodyInner {
     /// HTTP status code integer (e.g. `404`, `400`, `500`).
     pub code: u16,
@@ -178,19 +306,23 @@ pub struct HttpErrorBodyInner {
     /// Human-readable error message.
     pub message: String,
     /// Array of `ProtoJSON` `Any` detail objects (`@type`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_http_error_details",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub details: Vec<ErrorDetail>,
 }
 
 /// Outer HTTP+JSON/REST error envelope (`{"error": { ... }}`) per A2A Section 11.6.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpErrorBody {
     /// Error status payload.
     pub error: HttpErrorBodyInner,
 }
 
 /// Complete HTTP+JSON error representation including HTTP status code and optional headers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HttpErrorResponse {
     /// HTTP status code.
     pub status: StatusCode,
