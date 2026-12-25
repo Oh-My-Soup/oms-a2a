@@ -1,0 +1,21 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/a2a"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Agent2Agent (A2A) Protocol v1.0.1 and v0.3.0 interoperability runtime, canonical codec, JCS/JWS Agent Card signing, and multi-tenant task orchestration"
+
+[[interfaces]]
+slot = "frontend"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "a2a_protobuf_wire",
+    "a2a_v0_3_0_interop",
+    "a2a_v1_0_1_protojson",
+    "jcs_rfc8785_jws_signing",
+    "multi_tenant_task_runtime",
+]
