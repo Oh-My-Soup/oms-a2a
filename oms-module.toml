@@ -1,0 +1,34 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/a2a"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Full-specification Agent2Agent (A2A) Protocol v1.0.1 + v0.3.0 multi-binding server, client, TLS/mTLS & OAuth2/OIDC auth, SSRF-safe push notifications, OMS mesh bridge, Tool, and CLI"
+
+[[interfaces]]
+slot = "frontend"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "a2a_grpc_http2_binding",
+    "a2a_http_json_rest_binding",
+    "a2a_jsonrpc_binding",
+    "a2a_protobuf_wire",
+    "a2a_v0_3_0_interop",
+    "a2a_v1_0_1_protojson",
+    "jcs_rfc8785_jws_signing",
+    "multi_tenant_task_runtime",
+    "oauth2_oidc_mtls_auth",
+    "oms_mesh_gateway_bridge",
+    "push_notification_webhooks",
+    "ssrf_pinned_network_guard",
+]
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["a2a_client_tool", "ssrf_pinned_network_guard", "streaming_progress"]
