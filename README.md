@@ -6,7 +6,7 @@ and ecosystems over **all three normative A2A protocol bindings** — **JSON-RPC
 JCS + RFC 7515 JWS Agent Card signing, enterprise authentication (API Key, Bearer/JWT/JWKS, Basic,
 OAuth 2.0 + PKCE + Device Code, OIDC Discovery, TLS 1.3 / mTLS), SSRF-safe push notifications,
 a fail-closed `oms-mesh` gateway bridge, an `oms_sdk::Tool` (`name: "a2a"`), and the standalone
-`oms-a2a` CLI binary.
+`oms-a2a` client CLI binary.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ a fail-closed `oms-mesh` gateway bridge, an `oms_sdk::Tool` (`name: "a2a"`), and
 | [`src/push.rs`](src/push.rs) | SSRF-safe `PushWebhookSender` (1..=30s timeout, bounded exponential backoff, circuit breaker, `Authorization` + `X-A2A-Notification-Token`) and hardened `PushWebhookReceiver` (constant-time auth/token verification, task allowlist, bounded SHA-256 replay dedupe, rate limiting). |
 | [`src/bridge.rs`](src/bridge.rs) | Fail-closed `A2aMeshBridge` (`A2aExecutor`) publishing only explicitly allowlisted mesh skills in isolated guest sessions, `LiveMeshBridgeBackend` for `oms-mesh`, and `ExternalA2aPeerRegistry` outbound federation. |
 | [`src/tool.rs`](src/tool.rs) | OMS Slot 3 `oms_sdk::Tool` (`name: "a2a"`) declaring explicit `CapabilitySpec::NetworkConnect` invocation capabilities across all 13 operations. |
-| [`src/cli.rs`](src/cli.rs) / [`src/main.rs`](src/main.rs) | Standalone `oms-a2a` binary (`discover`, `verify-card`, `send`, `stream`, `get`, `list`, `cancel`, `subscribe`, `extended-card`, `push-config`, `serve`, `bridge`). |
+| [`src/cli.rs`](src/cli.rs) / [`src/main.rs`](src/main.rs) | Standalone `oms-a2a` client binary (`discover`, `verify-card`, `send`, `stream`, `get`, `list`, `cancel`, `subscribe`, `extended-card`, `push-config`). |
 
 ## Security Boundaries & Guarantees
 
@@ -82,6 +82,9 @@ a fail-closed `oms-mesh` gateway bridge, an `oms_sdk::Tool` (`name: "a2a"`), and
 
 ## CLI Usage (`oms-a2a`)
 
+The CLI is a client. The server and the mesh bridge are library parts: pass your own `A2aExecutor`
+or `MeshBridgeBackend` to `TaskRuntime` and serve it with `A2aServer`.
+
 ```bash
 # Discover an Agent Card (with strict JWS verification against JWKS)
 oms-a2a discover --url https://agent.example.com --jwks-file trusted-jwks.json
@@ -91,10 +94,4 @@ OMS_A2A_BEARER_TOKEN="..." oms-a2a send --url https://agent.example.com --text "
 
 # Stream real-time updates over JSON-RPC, HTTP+JSON, or gRPC
 OMS_A2A_BEARER_TOKEN="..." oms-a2a stream --url https://agent.example.com --binding grpc --text "Analyze"
-
-# Start a multi-binding TLS 1.3 A2A server
-OMS_A2A_SERVER_BEARER="..." oms-a2a serve --bind 127.0.0.1:8443 --tls-cert server.pem --tls-key server.key --sign-card
-
-# Start a fail-closed External-Network <-> OMS Mesh bridge
-OMS_A2A_BRIDGE_BEARER="..." oms-a2a bridge --bind 127.0.0.1:8090 --skill summarize=svc://summarizer:run
 ```

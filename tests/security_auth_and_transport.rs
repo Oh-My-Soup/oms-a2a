@@ -33,9 +33,7 @@ use oms_a2a::{
         constant_time_eq_str, discover_oauth_metadata, exchange_authorization_code,
         sign_compact_jwt, start_device_authorization,
     },
-    cli::{
-        BridgeArgs, Cli, CliCommand, GlobalClientArgs, PushConfigCommand, ServeArgs, execute_cli,
-    },
+    cli::{Cli, CliCommand, GlobalClientArgs, PushConfigCommand, execute_cli},
     error::A2aError,
     model::{
         AgentCapabilities, AgentCard, AgentInterface, Message, PROTOCOL_BINDING_HTTP_JSON,
@@ -842,33 +840,6 @@ fn redaction_handles_oversized_secrets_empty_secret_urls_violations_challenges_a
     assert!(!p_dbg.contains("cli-wh-cred-555"));
     assert!(!p_dbg.contains("q1"));
     assert!(!p_dbg.contains("q2"));
-
-    let serve = ServeArgs {
-        bind: "127.0.0.1:8080".parse().unwrap(),
-        name: "n".to_owned(),
-        description: "d".to_owned(),
-        tls_cert: None,
-        tls_key: None,
-        mtls_ca: None,
-        server_bearer: Some("cli-srv-bearer-666".to_owned()),
-        server_api_key: Some("cli-srv-key-777".to_owned()),
-        allow_anonymous: false,
-        sign_card: false,
-    };
-    let s_dbg = format!("{serve:?}");
-    assert!(!s_dbg.contains("cli-srv-bearer-666"));
-    assert!(!s_dbg.contains("cli-srv-key-777"));
-
-    let bridge = BridgeArgs {
-        bind: "127.0.0.1:8090".parse().unwrap(),
-        skills: Vec::new(),
-        peers: Vec::new(),
-        bridge_bearer: Some("cli-bridge-bearer-888".to_owned()),
-        tls_cert: None,
-        tls_key: None,
-    };
-    let b_dbg = format!("{bridge:?}");
-    assert!(!b_dbg.contains("cli-bridge-bearer-888"));
 }
 
 #[tokio::test]
