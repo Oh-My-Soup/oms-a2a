@@ -1,10 +1,14 @@
-//! Standalone `oms-a2a` client CLI parser and command dispatcher covering all 10 subcommands:
+//! Standalone `oms-a2a` CLI parser and command dispatcher covering all 12 subcommands:
 //! `discover`, `verify-card`, `send`, `stream`, `get`, `list`, `cancel`, `subscribe`,
-//! `extended-card`, and `push-config`.
+//! `extended-card`, `push-config`, `serve`, and `bridge`.
+
+pub mod server_cmd;
 
 use std::{fmt, io::Write, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+pub use server_cmd::{BridgeArgs, ServeArgs};
+use server_cmd::{run_bridge_command, run_serve_command};
 
 use crate::{
     auth::{ApiKeyLocation, OutboundAuth, TlsClientConfig},
@@ -26,7 +30,7 @@ use crate::{
     signing::{Jwks, KeyStore, VerificationMode, VerificationPolicy, verify_agent_card_json},
 };
 
-/// Standalone `Agent2Agent` (A2A) v1.0.1 + v0.3.0 client CLI.
+/// Standalone `Agent2Agent` (A2A) v1.0.1 + v0.3.0 client, server, and OMS mesh gateway CLI.
 #[derive(Debug, Parser)]
 #[command(name = "oms-a2a", version, about)]
 pub struct Cli {
@@ -299,6 +303,10 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: PushConfigCommand,
     },
+    /// Run a standalone multi-binding A2A server (Discovery + JSON-RPC + HTTP+JSON + gRPC).
+    Serve(ServeArgs),
+    /// Run a fail-closed External-Network <-> OMS Mesh gateway bridge server.
+    Bridge(BridgeArgs),
 }
 
 /// Nested subcommands for `oms-a2a push-config`.
@@ -700,6 +708,22 @@ async fn execute_cli_inner<W: Write>(cli: Cli, out: &mut W) -> Result<(), A2aErr
         CliCommand::PushConfig { action } => {
             Box::pin(execute_push_config_command(&cli.global, action, out)).await
         }
+        CliCommand::Serve(args) => {
+            Box::pin(run_serve_command(
+                args,
+                cli.global.allow_insecure_loopback,
+                out,
+            ))
+            .await
+        }
+        CliCommand::Bridge(args) => {
+            Box::pin(run_bridge_command(
+                args,
+                cli.global.allow_insecure_loopback,
+                out,
+            ))
+            .await
+        }
     }
 }
 
@@ -878,7 +902,7 @@ async fn resolve_cli_interface(
     Ok(iface)
 }
 
-fn read_text_file(path: &PathBuf) -> Result<String, A2aError> {
+pub(crate) fn read_text_file(path: &PathBuf) -> Result<String, A2aError> {
     use std::io::Read as _;
 
     let file = std::fs::File::open(path).map_err(|err| {
@@ -914,7 +938,10 @@ fn read_text_file(path: &PathBuf) -> Result<String, A2aError> {
     })
 }
 
-fn write_json_line<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> Result<(), A2aError> {
+pub(crate) fn write_json_line<W: Write, T: serde::Serialize>(
+    out: &mut W,
+    value: &T,
+) -> Result<(), A2aError> {
     let serialized = serde_json::to_string(value)
         .map_err(|err| A2aError::codec(format!("failed serializing CLI JSON output: {err}")))?;
     writeln!(out, "{serialized}").map_err(|err| A2aError::Internal {
